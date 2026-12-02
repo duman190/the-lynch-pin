@@ -282,7 +282,7 @@ Measured cost:
 | `--llm-reasoning` | `LYNCH_LLM_REASONING` | `off` (sends `reasoning_effort: "none"`; `on` keeps the model's thinking) |
 | `--llm-autoload` | `LYNCH_LLM_AUTOLOAD=1` | off (asks LM Studio to load the model with `--llm-ctx`) |
 | `--llm-parallel` | `LYNCH_LLM_PARALLEL` | `4` AI overviews generated at once: the switchboard admits 4 per Splash model (see *Local AI tuning*) |
-| `--llm-rpm` | `LYNCH_LLM_RPM` | `20`: low watermark, AI overviews a minute the local model is given (the 27B's). Measured on the M6 with `--llm-parallel 4`: 72 for Qwen3.6-35B-A3B (~40 under sustained load), 20 for the 27B (~15 sustained) and Inkling-2-Mini (~16 sustained); 1 for Flash-Next on Strata with `--llm-parallel 1` (see *Benchmark: the M6 Mac mini*) |
+| `--llm-rpm` | `LYNCH_LLM_RPM` | `20`: low watermark, AI overviews a minute the local model is given (the 27B's). Measured on the M6 with `--llm-parallel 4`: 72 for Qwen3.6-35B-A3B (~40 under sustained load), 20 for the 27B and Inkling-2-Mini (~16 sustained); 1 for Flash-Next on Strata with `--llm-parallel 1` (see *Benchmark: the M6 Mac mini*) |
 | `--gemini-model` | `LYNCH_GEMINI_MODEL` | `gemini-flash-lite-latest`: offload above the low watermark, with `GEMINI_API_KEY` set |
 | `--gemini-rpm` / `--gemini-rpd` | `LYNCH_GEMINI_RPM` / `LYNCH_GEMINI_RPD` | `15` a minute (the free tier's limit per model) / `975` a Pacific day (room for the daily scans' backup tier) |
 | `--no-gemini` | `LYNCH_GEMINI=0` | Gemini offload on when `GEMINI_API_KEY` is set |
@@ -366,8 +366,8 @@ Gemini's line is from the four 2026-10-07 runs (Flash-Lite at 15 a minute, n=60)
 | Qwen3.8-27B | 8/min | 8/8 | 8 / 8 | 2.6 / 15.2 / 15.2 s | 18.9 / 23.8 / 23.8 s | 22 |
 | | 12/min | 12/12 | 12 / 12 | 11.9 / 24.6 / 24.9 s | 27.2 / 37.8 / 39.2 s | 22 |
 | | 16/min | 16/16 | 15 / 11 | 21.0 / 35.6 / 43.6 s | 33.8 / 48.2 / 53.4 s | 22 |
-| | **20/min** | 20/20 | 17 / 14 | 19.9 / 40.3 / 43.3 s | 32.9 / 54.0 / **55.6 s** | 22 |
-| | 24/min | 24/24 | 17 / 13 | 24.7 / 52.3 / 56.4 s | 38.3 / 65.1 / 67.3 s | 22 |
+| | **20/min** *(2026-12-01, Splash 1.7.4)* | 20/20 | 18 / 15 | 20.7 / 38.7 / 40.6 s | 33.1 / 49.9 / **51.9 s** | 22 |
+| | 24/min *(2026-12-01, Splash 1.7.4)* | 24/24 | 18 / 15 | 20.2 / 46.7 / 50.9 s | 35.0 / 59.2 / 61.8 s | 22 |
 | Inkling-2-Mini `UD-Q4_K_M` *(2026-12-01, no-think)* | 12/min | 12/12 | 12 / 12 | 7.9 / 17.8 / 18.1 s | 21.9 / 32.1 / 33.4 s | 28 |
 | | **20/min** | 20/20 | 18 / 14 | 17.1 / 36.6 / 44.7 s | 30.5 / 50.2 / **54.3 s** | 26 |
 | | 24/min | 24/24 | 18 / 14 | 20.8 / 48.6 / 51.7 s | 37.1 / 60.0 / 62.3 s | 26 |
@@ -381,9 +381,9 @@ No local request failed in any run, and all but one got a complete overview (one
 - **Qwen3.6-35B-A3B: 72/min** (up from 56/min on 2026-10-27) is the highest watermark measured where every overview finished within a minute (slowest 51.2 s at 75 req/min; 80/min at 100 req/min crossed the minute at 68.9 s max, p90 63.8 s).
   - It now sustains **~40–41 overviews a minute** (up from ~33), with each of 4 streams at **~58 tok/s** (up from ~46; ~243 tok/s aggregate, 52% speculative draft acceptance, ~2100 tok/s prefill).
   - Apples-to-apples at the same arrival rates: 24/min max dropped from 20.2 s to 10.4 s, 48/min from 29.7 s to 17.5 s, 56/min from 54.4 s to 38.0 s, and 72/min from 80.0 s to 51.2 s — despite the ~85-token longer prompt.
-- **Qwen3.8-27B: 20/min** (up from 12/min on 2026-10-27) is its new 1-minute point (slowest 55.6 s; 24/min crossed at 67.3 s).
-  - It now sustains **~15 overviews a minute** (up from ~10), with each of 4 streams at **~22 tok/s** (up from ~15–16; ~87 tok/s aggregate, ~36% draft acceptance, ~485 tok/s prefill). At the old 12/min watermark, max latency fell from 56.6 s to 39.2 s and all 12 finished within the minute.
-  - **32 GB state-cache note:** with target (15.1 GB) + draft (1.27 GB) + vision (0.93 GB) + ANE FFN weights fixed at 19.84 GB, Splash has 5.89 GB of dynamic headroom. After ~60–80 unique tickers fill that budget with ~49 MB GDN state entries, a 4th concurrent lane can briefly hit ~10 s of `claim_wait` while reclaiming/offloading state to disk (seen in the 16/min row, whose p90/max sat close to 20/min).
+- **Qwen3.8-27B: 20/min** (up from 12/min on 2026-10-27) holds on Splash 1.7.4 with ~8 s of headroom (slowest **51.9 s**, down from 55.6 s on Splash 1.7.0; 24/min still crosses the minute at **61.8 s**, down from 67.3 s).
+  - It now sustains **~16 overviews a minute** (up from ~15 on Splash 1.7.0 and ~10 on 1.4.1), with each of 4 streams at **~22 tok/s** (aggregate decode up to **102 tok/s**, ~36% draft acceptance, ~465–485 tok/s prefill). At the old 12/min watermark, max latency fell from 56.6 s to 39.2 s and all 12 finished within the minute.
+  - **32 GB state-cache note:** Splash 1.7.4 handled state eviction cleanly (`claim_wait: 0` across 32 evictions on the 2026-12-01 runs, vs occasional ~10 s `claim_wait` on Splash 1.7.0 once ~60–80 unique tickers filled the 5.89 GB dynamic budget behind 19.84 GB of fixed weights).
 - **Inkling-2-Mini `UD-Q4_K_M` (port 8003, Splash 1.7.4): 20/min** (slowest 54.3 s; 24/min crossed at 62.3 s; 12/min finished in 33.4 s) — the same 1-minute watermark as Qwen3.8-27B.
   - With the switchboard's `templates/inkling2-no-think.jinja` (`reasoning_effort: "none"` → 0 reasoning tokens), it decodes faster than the 27B (**~26–27 tok/s** per stream across 4 streams, ~96 tok/s aggregate, 46% draft acceptance, ~895 tok/s prefill, **0 `claim_wait`** with 322K resident KV), and solo latency is ~2 s faster (6.9 s vs 9.1 s).
   - However, its replies average **~25% longer** (~350–370 tokens vs ~280 on 27B), so sustained throughput is nearly identical (**~16 overviews/min** vs ~15/min). Without the custom no-think template (stock thinking on), it emitted 1,332–2,834 reasoning tokens per overview (28–48 s solo; 75.3 s max at 4/min).
@@ -420,7 +420,7 @@ One overview = **prefill** (≈ time to first token) + **decode** (reply tokens 
 | Decode, one stream | 131-146 tok/s | 32-42 tok/s | 46-57 tok/s | 4.3-5.6 tok/s |
 | Decode, per stream at 4 at once | ~58 tok/s | ~22 tok/s | ~26-27 tok/s | — (one at a time) |
 | Time per overview, alone | 2.1-2.7 s | 6.5-10.1 s | 5.7-8.6 s | 47-67 s |
-| Overviews a minute, sustained | ~40-41 | ~15 | ~16 | ~1 |
+| Overviews a minute, sustained | ~40-41 | ~16 | ~16 | ~1 |
 
 **Prefix cache.** The static instructions come first, as the system message, so they cost nothing after warm-up and only the per-ticker data is prefilled. On Splash every overview reports `cached_tokens: 288` on the Qwens and `320` on Inkling-2-Mini (see *Serving* below for why the portal primes it). Strata reported 0 cached tokens for every ticker request.
 
@@ -467,7 +467,7 @@ Speeds are in the table above.
 - It paraphrases the verdict ("seems optimistic" rather than "a stretch"), sometimes writes a sentence that doesn't make sense ("assumes a significant margin of safety"), and tends to skip what the math demands operationally.
 - It once skipped the "🤖:" label but labelled the other two sections. The parser now treats unlabelled text before the first label as the overview, instead of dropping it ("partial reply").
 
-**Pick:** the A3B with `--llm-parallel 4` when several people use the portal: ~40–41 overviews/min sustained on the M6 (72/min 1-min burst), with a first token in ~0.3 s when nothing is queued. The **27B** (~15/min sustained, 20/min 1-min burst) for the cleaner write-up (kept over Inkling-2-Mini, which ties its 20/min watermark but slips more with thinking off). Flash-Next (~1/min) for overnight jobs. The defaults: the 27B online (`--llm-rpm 20`, `--llm-parallel 4`) and Flash-Next for the nightly pre-cache.
+**Pick:** the A3B with `--llm-parallel 4` when several people use the portal: ~40–41 overviews/min sustained on the M6 (72/min 1-min burst), with a first token in ~0.3 s when nothing is queued. The **27B** (~16/min sustained, 20/min 1-min burst) for the cleaner write-up (kept over Inkling-2-Mini, which ties its 20/min watermark but slips more with thinking off). Flash-Next (~1/min) for overnight jobs. The defaults: the 27B online (`--llm-rpm 20`, `--llm-parallel 4`) and Flash-Next for the nightly pre-cache.
 
 **Small-model labelling.** About 1 reply in 30 from the A3B had all three paragraphs in order but no labels at all. The parser now assigns exactly three unlabelled paragraphs to overview, reverse DCF and stomach test, in that order.
 
