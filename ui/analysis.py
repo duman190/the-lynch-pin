@@ -34,9 +34,10 @@ def _default_backends():
     from engine.income_statement_grader import grade_ticker as grade_income
     from engine.lynch_pin_core import LynchPinEngine
     from engine.technical_timing import analyze, backtest_edge
+    from ui import dcf
     from ui.levels import price_levels
     return {"engine": LynchPinEngine, "grade_income": grade_income, "grade_bs": grade_bs,
-            "technicals": analyze, "levels": price_levels, "edge": backtest_edge,
+            "technicals": analyze, "levels": price_levels, "edge": backtest_edge, "dcf": dcf.build,
             "visualizer": fastchart.visualizer_class()}
 
 
@@ -170,6 +171,13 @@ class TickerAnalyzer:
             ctx["g"] = b["grade_income"](ticker_obj)
             ctx["b"] = b["grade_bs"](ticker_obj)
             data["income"], data["credit"] = format_income(ctx["g"]), format_credit(ctx["b"])
+            dcf_fn = b.get("dcf")
+            if dcf_fn is not None and "row" in ctx:
+                try:  # the DCF model (ui/dcf.py) is a bonus: never fail the grades over it
+                    data["dcf"] = dcf_fn(ctx["engine"], data)
+                except Exception as e:
+                    print(f"⚠️  {sym} DCF: {type(e).__name__}: {e}")
+                    data["dcf"] = None
             return "done" if (ctx["g"] or ctx["b"]) else "skipped"
 
         def do_tech():

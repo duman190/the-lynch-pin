@@ -23,6 +23,7 @@
   <script src="/static/valuation.js" defer></script>
   <script src="/static/popular.js" defer></script>
   <script src="/static/track.js" defer></script>
+  <script src="/static/dcf.js" defer></script>
   <script src="/static/portfolio.js" defer></script>
   <script src="/static/backtest.js" defer></script>
 </head>
@@ -230,6 +231,20 @@
       <button type="button" class="lightbox-close" id="bt-close" aria-label="Close the backtest">×</button>
     </div>
     <div class="bt-body" id="bt-body"></div>
+  </dialog>
+
+  <dialog id="dcf" class="dcf-dialog" aria-labelledby="dcf-title">
+    <div class="track-head">
+      <div>
+        <h2 id="dcf-title">DCF model</h2>
+        <p class="muted small" id="dcf-sub" role="status"></p>
+      </div>
+      <div class="dcf-head-btns">
+        <button type="button" class="btn-ghost dcf-reset" id="dcf-reset" disabled title="Back to the engine's bear / base / bull cases">↺ Reset</button>
+        <button type="button" class="lightbox-close" id="dcf-close" aria-label="Close the DCF model">×</button>
+      </div>
+    </div>
+    <div class="dcf-body" id="dcf-body"></div>
   </dialog>
 
   <dialog id="track" aria-labelledby="track-title">

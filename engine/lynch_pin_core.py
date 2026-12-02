@@ -650,6 +650,8 @@ class LynchPinEngine:
 
             pe_raw = close[common] / ttm_m[common]
             pe = pe_raw[(pe_raw > 3) & (pe_raw < 300)].dropna()
+            # Kept for the portal's DCF model (ui/dcf.py): the 5Y trailing P/E and month-end prices
+            self._pe_history, self._monthly_close = pe, close
 
             # Primary: reconstructed forward PEG (B2); fallback: legacy
             # trailing-PE scaling when SEC revenue is unavailable
@@ -722,6 +724,13 @@ class LynchPinEngine:
             bull_roi = roi(bull_peg) * 100 + div_yield
             bear_roi = roi(bear_peg) * 100 + div_yield
             risk = growth_pct > 99 or curr_peg >= 2.5 or dev_sd == 0.0 or not curr_pe or curr_pe <= 0 or base_roi < 9.0
+            # The exact (unrounded) inputs behind the three ROIs, for the portal's DCF model (ui/dcf.py)
+            self.projection = {
+                "price": curr_price, "growth_pct": growth_pct, "base_eps": base_eps,
+                "eps_multiple": _eps_multiple(growth_pct), "terminal_growth": terminal_growth,
+                "pegs": {"bear": bear_peg, "base": base_peg, "bull": bull_peg},
+                "roi": {"bear": bear_roi, "base": base_roi, "bull": bull_roi}, "div_yield": div_yield,
+            }
 
             return {
                 "Ticker": f"{self.symbol}*" if risk else self.symbol,

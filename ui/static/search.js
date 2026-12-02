@@ -250,9 +250,11 @@
       el("h3", { class: "sub-h", text: "5Y ROI projection" + (st.div_yield >= 0.05 ? ` · incl. ${fx(st.div_yield, 1)}% dividend` : "") }),
       roiBars(st),
       el("div", { class: "chart-slot", id: "chart-slot" }, chartButton()),
+      window.LynchDCF ? el("div", { class: "dcf-slot", id: "dcf-slot" }, dcfButton()) : null,
       window.LynchTrack ? el("button", { type: "button", class: "btn-ghost btn-track",
         onclick: () => window.LynchTrack.open(d.ticker || S.sym) }, "View track record") : null);
     fillChart();
+    fillDcf();
     // widths via CSSOM (CSP forbids inline style attributes)
     requestAnimationFrame(() => card.querySelectorAll(".roi-bar").forEach((b) => { b.style.width = `${b.dataset.w}%`; }));
   }
@@ -281,6 +283,30 @@
     const { ticker, url, preview } = S.chart;
     const alt = `${ticker} PEG valuation deviation chart: bell curve of the 5-year PEG history with today's position, stats, income grade and credit rating`;
     slot.replaceChildren(el("button", { type: "button", class: "btn-primary btn-chart", onclick: () => openLightbox(preview, alt, `${ticker}_valuation.png`, url) }, "View chart"));
+  }
+
+  /* "DCF model" (dcf.js): the engine's bear / base / bull cases as editable assumptions. Its data (ui/dcf.py) comes
+     with the grades stage, after the Valuation card: the button waits disabled, like View chart. */
+  function dcfButton() {
+    return el("button", { type: "button", class: "btn-ghost btn-track btn-dcf", disabled: true, title: "The DCF model is still loading" }, "DCF model");
+  }
+
+  function renderDcf(d) {
+    S.dcf = d.dcf || null;
+    S.dcfSettled = true;
+    fillDcf();
+  }
+
+  function fillDcf() {
+    const slot = $("#dcf-slot");
+    if (!slot) return;
+    if (!S.dcf) {  // still loading: keep the disabled button; no model for this ticker: nothing to offer
+      if (S.dcfSettled) slot.replaceChildren();
+      return;
+    }
+    const sym = S.sym, dcf = S.dcf;
+    slot.replaceChildren(el("button", { type: "button", class: "btn-ghost btn-track btn-dcf",
+      title: "Edit the 5-year assumptions behind the bear / base / bull ROI", onclick: () => window.LynchDCF.open(sym, dcf) }, "DCF model"));
   }
 
   function renderIncome(d) {
@@ -754,7 +780,7 @@
   }
 
   /* ── polling state machine ──────────────────────────────────────────────── */
-  const CARD_FOR = { stats: [renderValuation], grades: [renderIncome, renderCredit], technicals: [], edge: [renderTech], plot: [renderPlot] };
+  const CARD_FOR = { stats: [renderValuation], grades: [renderIncome, renderCredit, renderDcf], technicals: [], edge: [renderTech], plot: [renderPlot] };
 
   function applySnapshot(snap) {
     S.lastSnap = snap;
@@ -967,6 +993,8 @@
     S.rendered = new Set();
     S.chart = null;
     S.plotSettled = false;
+    S.dcf = null;
+    S.dcfSettled = false;
     S.polled = false;
     skeleton(sym);
     pushRecent(sym);
