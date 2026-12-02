@@ -25,10 +25,9 @@
     ["shares", "Share count", "%/yr", "Diluted shares' change a year: negative = buybacks. Editing it keeps the net margin: EPS growth follows.", true],
     ["pe", "Exit P/E", "× fwd", "The forward P/E the stock trades at in 5 years. Historical: the median trailing P/E of the last 5 years.", false],
     ["pfcf", "Exit P/FCF", "× fwd", "The forward price / free cash flow in 5 years. Historical: the median at the fiscal year ends.", false],
-    ["desired", "Desired return", "%/yr", "The return you want: Buy below is the price that earns it.", true],
   ];
   const LIMIT = { rev_growth: [-90, 500], eps_growth: [-90, 500], net_margin: [0, 100], fcf_margin: [-100, 100],
-    shares: [-50, 50], pe: [0, 1000], pfcf: [0, 1000], desired: [-50, 100] };
+    shares: [-50, 50], pe: [0, 1000], pfcf: [0, 1000] };
   const D = { data: null, sym: "", a: null, pre: null, in: null, res: null, pick: "base", inputs: {}, cells: {},
     ro: null, geo: null, raf: 0 };
   const isNum = (v) => typeof v === "number" && Number.isFinite(v);
@@ -108,7 +107,7 @@
     ["retPE", "Return / yr · P/E", "Annualised 5-year return valued on the exit P/E, dividend included. Historical: the share price's growth a year over the last 5 years (dividends not included).", "price_cagr"],
     ["retFCF", "Return / yr · P/FCF", "The same, valued on the exit P/FCF", null],
     ["ptPE", "Price in 5Y · P/E", "Exit P/E × the forward EPS in 5 years. Historical: today's price", "price"],
-    ["fvPE", "Buy below · P/E", "The price today that earns the desired return (dividend included), and how far today's price is from it", null],
+    ["fvPE", "Buy below · P/E", "The price today that earns the hurdle return (the ~9%/yr of an index fund, dividend included), and how far today's price is from it", null],
     ["fvFCF", "Buy below · P/FCF", "The same, valued on the exit P/FCF", null],
     ["rev", "Revenue", "What it has to sell in the exit year. Historical: the last twelve months", "revenue"],
     ["ni", "Net income", "What it has to earn in the exit year. Historical: the last twelve months", "net_income"],
