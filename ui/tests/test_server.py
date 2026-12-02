@@ -378,6 +378,29 @@ def test_refusal_hint_escapes_the_host_header(tmp_path, capsys):
     assert not any(ord(ch) < 0x20 or 0x7f <= ord(ch) < 0xa0 for ch in line), line
 
 
+def test_idle_keep_alive_timeouts_are_not_logged(tmp_path, capsys, monkeypatch):
+    """Closing a keep-alive socket after ``timeout`` idle seconds is routine; it used to log a line per connection."""
+    import socket
+    s = Settings()
+    s.cache_dir = str(tmp_path / "cache")
+    handler = make_handler(PortalApp(s))
+    monkeypatch.setattr(handler, "timeout", 0.2)
+    httpd = PortalServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        port = httpd.server_address[1]
+        c = socket.create_connection(("127.0.0.1", port), timeout=5)
+        c.sendall(f"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode())
+        while c.recv(65536):  # the reply, then the server closes the idle socket
+            pass
+        c.close()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    err = capsys.readouterr().err
+    assert '"GET /api/health HTTP/1.1" 200' in err and "timed out" not in err
+
+
 def test_to_json_survives_a_lone_surrogate():
     """Third-party text (a company name, a post) with a lone surrogate must not break every reply for that ticker."""
     assert json.loads(to_json({"name": "Acme \ud800 Corp"}))["name"].startswith("Acme ")

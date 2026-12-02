@@ -242,6 +242,11 @@ def make_handler(app):
             line = PORTFOLIO_QUERY_RE.sub(r"\1?…", line)  # a portfolio's positions (amounts) stay out of the log
             sys.stderr.write(f"[{self.log_date_time_string()}] {self.client_addr()} {line}\n")
 
+        def log_error(self, fmt, *args):
+            if fmt.startswith("Request timed out"):  # a keep-alive socket idle for `timeout`, closed: routine
+                return
+            self.log_message(fmt, *args)
+
         def send_response(self, code, message=None):
             self._code = code  # for the stats page
             super().send_response(code, message)
@@ -612,7 +617,13 @@ def make_handler(app):
                 if not KEY_RE.match(key):
                     return self.send_error_json(HTTPStatus.BAD_REQUEST, "invalid portfolio key")
                 if path.endswith("/ai"):
-                    return self.send_json(pf.request_ai(key))
+                    snap = pf.request_ai(key, client=self.client_ip() if app.public else None)
+                    if snap.get("status") == "busy":
+                        self._reason = snap["reason"]
+                        return self._send(HTTPStatus.TOO_MANY_REQUESTS, to_json(snap),
+                                          "application/json; charset=utf-8",
+                                          extra={"Retry-After": str(snap["retry_after"])})
+                    return self.send_json(snap)
                 dd = pf.backtest(key) if path.endswith("/backtest") else pf.deep_dive(key)
                 if dd is None:
                     return self.send_error_json(HTTPStatus.NOT_FOUND, "analyze this portfolio first")
@@ -972,7 +983,8 @@ def parse_args(argv=None):
                         "(default: only an AI on/off dot)")
     p.add_argument("--public", action="store_true", default=s.public,
                    help="serve the internet through a tunnel on this machine (e.g. cloudflared → localhost): any "
-                        "Host name, visitor IPs from CF-Connecting-IP, 2 analyses at a time per visitor (LYNCH_UI_VISITOR_ANALYSES), "
+                        f"Host name, visitor IPs from CF-Connecting-IP, {s.visitor_analyses} analyses at a time per visitor "
+                        "(LYNCH_UI_VISITOR_ANALYSES), "
                         "no /api/cache. The portal listens on loopback only (not with --lan); the stats page "
                         "(--stats-port) answers LAN / Tailscale clients only")
     p.add_argument("--social-read-at", default=s.social_read_at, metavar="HH:MM",

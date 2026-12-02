@@ -488,7 +488,7 @@ class JobManager:
                 done = self._ai_done(sym, entry, refresh)
                 if done is not None:
                     return done
-                local_pending = len(self._ai_queue) + sum(j.backend == "local" for j in self._ai_running.values())
+                local_pending = self._local_pending()
                 route, wait = self.inference.admit(sym, bool(st.get("available")), local_pending, warm=warm,
                                                    cache_ok=cache_ok)
                 if route is None:
@@ -507,6 +507,16 @@ class JobManager:
         if backend == "cache":
             return self._cache_queue, self.cache_workers, self.cache_llm
         return self._ai_queue, self.ai_workers, self.llm
+
+    def local_pending(self):
+        """Local-model overviews queued or being written right now: the backlog the inference queue admits against
+        (the Portfolio Analyzer asks before admitting a portfolio verdict)."""
+        with self._cv:
+            return self._local_pending()
+
+    def _local_pending(self):
+        """Lock held: see ``local_pending``."""
+        return len(self._ai_queue) + sum(j.backend == "local" for j in self._ai_running.values())
 
     def _ai_done(self, sym, entry, refresh):
         """Lock held: today's overview of ``sym`` if one is written (or just finished), else None."""

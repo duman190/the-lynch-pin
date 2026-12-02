@@ -421,12 +421,31 @@
   }
 
   /* ── AI overview: the verdict, with the ticker overview's metrics bar ────── */
-  function aiHead(ai) {
+  function aiHead(ai, quick) {
+    if (quick) return el("div", { class: "card-title-row" }, el("h3", { class: "sub-h", id: "pf-ai-title" }, "⚡ Quick overview"));
     const h = P.app && P.app.health && P.app.health.ai;
     const model = (ai && ai.model) || (h && h.model);
     const short = (h && h.model === model && h.model_short) || model;
     return el("div", { class: "card-title-row" }, el("h3", { class: "sub-h", id: "pf-ai-title" }, "🤖 AI overview"),
       model && verbose() ? el("span", { class: "chip", title: `Model ${model}`, text: short }) : null);
+  }
+
+  /** ↻ Retry AI, counting down the server's ``retry_after`` (s) until a model is likely free. */
+  function retryButton(wait, key, token) {
+    const btn = el("button", { type: "button", class: "btn-ghost", onclick: () => pollAI(key, token) }, "↻ Retry AI");
+    let left = isNum(wait) ? Math.ceil(wait) : 0;
+    if (left > 0) {
+      btn.disabled = true;
+      const tick = () => {
+        if (token !== P.token) return;
+        btn.textContent = left > 0 ? `↻ Retry AI (${left}s)` : "↻ Retry AI";
+        if (left <= 0) { btn.disabled = false; return; }
+        left -= 1;
+        setTimeout(tick, 1000);
+      };
+      tick();
+    }
+    return btn;
   }
 
   function aiSection(label, text, cls) {
@@ -447,8 +466,12 @@
     const set = (node, text) => { if (node.textContent !== text) node.textContent = text; };
     return {
       update(ai) {
-        const h = aiHead(ai);
+        const live = !AI_FINAL.has(ai.status);
+        // no verdict for now (no model free, or it failed): the rule-based Quick verdict stands in, with ↻ Retry AI
+        const quick = !live && ai.status !== "done" && ai.quick;
+        const h = aiHead(ai, !!quick);
         if (h.textContent !== head.textContent) { head.replaceWith(h); head = h; }
+        metrics.hidden = line.hidden = !!quick;
         const m = ai.metrics || {};
         set(dd.ttft, isNum(m.ttft_s) ? `${m.ttft_s.toFixed(1)}s` : "—");
         set(dd.speed, isNum(m.tok_s) ? `${m.tok_s.toFixed(1)} tok/s` : "—");
@@ -458,8 +481,21 @@
           ? `${nf.format(m.reasoning_tokens)} tok${isNum(m.thinking_s) ? ` · ${m.thinking_s.toFixed(1)}s` : ""}`
           : (off ? "off" : "—"));
         set(dd.elapsed, isNum(m.elapsed_s) ? `${m.elapsed_s.toFixed(1)}s` : "—");
-        const live = !AI_FINAL.has(ai.status);
         const kids = [];
+        if (quick) {
+          const why = ai.reason === "busy" ? "AI overviews are at capacity right now"
+            : ai.reason === "offline" ? "The AI model is offline"
+            : `The AI verdict didn't come through${ai.error ? ` (${ai.error})` : ""}`;
+          kids.push(el("div", { class: "hint-box ai-fallback" },
+            el("span", { text: `🤖 ${why}, so here is the rule-based Quick verdict. ` }), retryButton(ai.retry_after, key, token)));
+          if (quick.verdict) kids.push(el("p", { class: "ai-text pf-verdict" }, quick.verdict));
+          if (quick.bull) kids.push(aiSection("🐂 Bull", quick.bull, "ai-bull"));
+          if (quick.bear) kids.push(aiSection("🐻 Bear", quick.bear, "ai-bear"));
+          kids.push(el("p", { class: "muted small" }, "Built from the numbers above by fixed rules. Not financial advice."));
+          box.setAttribute("aria-busy", "false");
+          body.replaceChildren(...kids);
+          return;
+        }
         if (ai.verdict) kids.push(el("p", { class: "ai-text pf-verdict" }, ai.verdict));
         if (ai.bull) kids.push(aiSection("🐂 Bull", ai.bull, "ai-bull"));
         if (ai.bear) kids.push(aiSection("🐻 Bear", ai.bear, "ai-bear"));
@@ -476,7 +512,7 @@
         } else {
           set(line, ai.error || "AI overview unavailable.");
           line.className = "ai-status red";
-          kids.push(el("button", { type: "button", class: "btn-ghost", onclick: () => pollAI(key, token) }, "↻ Retry AI"));
+          kids.push(retryButton(ai.retry_after, key, token));
           box.setAttribute("aria-busy", "false");
         }
         body.replaceChildren(...kids);
@@ -491,7 +527,13 @@
       if (token !== P.token) return;
       let ai;
       try { ai = await getJSON(`/api/portfolio/ai?k=${encodeURIComponent(key)}`); } catch (e) {
-        if (token === P.token) P.ai.update({ status: "error", error: e.message });
+        if (token !== P.token) return;
+        if (e.status === 429) {  // this visitor's previous portfolio's verdict goes first: wait and ask again
+          P.ai.update({ status: "queued" });
+          P.aiTimer = setTimeout(tick, (e.retryAfter || 10) * 1000);
+          return;
+        }
+        P.ai.update({ status: "error", error: e.message });
         return;
       }
       if (token !== P.token) return;

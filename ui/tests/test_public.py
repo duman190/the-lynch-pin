@@ -99,16 +99,17 @@ def test_one_analysis_at_a_time_per_visitor(settings, gate):
         stop(httpd, jm)
 
 
-def test_two_analyses_per_visitor_by_default(settings, gate):
-    assert Settings().visitor_analyses == 2
+def test_four_analyses_per_visitor_by_default(settings, gate):
+    assert Settings().visitor_analyses == 4
     httpd, jm = serve(settings, gate, max_per_client=settings.visitor_analyses)
     try:
-        for sym in ("MSFT", "AAPL"):
+        for sym in ("MSFT", "AAPL", "KO", "COST"):
             r, a = get(httpd, f"/api/ticker/{sym}", ip="203.0.113.5")
             assert r.status == 200 and a["status"] in ("queued", "running")
         r, busy = get(httpd, "/api/ticker/NVDA", ip="203.0.113.5")
         assert r.status == 429 and busy["reason"] == "visitor_busy"
-        assert "2 analyses at a time per visitor" in busy["error"] and "MSFT" in busy["error"] and "AAPL" in busy["error"]
+        assert "4 analyses at a time per visitor" in busy["error"]
+        assert all(sym in busy["error"] for sym in ("MSFT", "AAPL", "KO", "COST"))
     finally:
         stop(httpd, jm)
 

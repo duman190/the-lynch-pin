@@ -277,3 +277,28 @@ def test_public_refreshes_once_a_day_per_visitor(tmp_path, enrich):
             assert app.jobs.fmp_budget is None
     finally:
         app.jobs.shutdown()
+
+
+def test_portfolio_overview_reads_the_weighted_metrics():
+    """The Portfolio Analyzer's Quick verdict (no model free): the X-ray's weighted metrics by fixed rules."""
+    from ui.quick import portfolio_overview
+    good = portfolio_overview({"PEG": 1.3, "Growth": 14.2, "Trend": 16.0, "Bull": 18.0, "Base": 11.3, "Bear": 2.1,
+                               "Dev_SD": -0.4, "IncomeGrade": "A+", "CreditRating": "AA", "Coverage": 1.0},
+                              {"MSFT": 0.2, "AAPL": 0.2, "KO": 0.2, "V": 0.2, "COST": 0.2})
+    assert good["verdict"].startswith("Fairly priced for its growth: a weighted PEG of 1.30 on 14.2%/yr")
+    assert "base case of 11.3%/yr over 5 years (bull 18.0%, bear 2.1%)" in good["verdict"]
+    assert "clears the ~9% hurdle" in good["bull"] and "0.40 SD below" in good["bull"] and "in line" in good["bull"]
+    assert "income grade A+" in good["bull"] and "credit rating AA" in good["bull"]
+    assert good["bear"] == "Nothing stands out on the downside by these rules."
+
+    bad = portfolio_overview({"PEG": 2.8, "Growth": 45.0, "Trend": 10.0, "Bull": 12.0, "Base": 6.0, "Bear": -4.0,
+                              "Dev_SD": 1.4, "IncomeGrade": "C", "CreditRating": "BB", "Coverage": 0.6},
+                             {"NVDA": 0.7, "AMD": 0.3})
+    assert bad["verdict"].startswith("Expensive for its growth: a weighted PEG of 2.80")
+    assert bad["bull"] == "Nothing stands out on the upside by these rules."
+    for text in ("below the ~9% hurdle", "bear case loses money", "1.40 SD above", "hard to sustain",
+                 "re-acceleration", "income grade C", "BB (junk)", "NVDA is 70%", "Only 60% of the portfolio's weight"):
+        assert text in bad["bear"], text
+
+    few = portfolio_overview({"PEG": None, "Coverage": 1.0}, {"MSFT": 0.25, "AAPL": 0.25, "KO": 0.25, "V": 0.25})
+    assert few["verdict"] == "Not enough valuation data to price this portfolio." and "Only 4 positions" in few["bear"]

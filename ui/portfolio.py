@@ -17,6 +17,7 @@ import json
 import math
 import os
 import re
+import sys
 import threading
 import time
 
@@ -29,6 +30,8 @@ _TICKER_RE = re.compile(r"^[A-Z][A-Z0-9.\-]{0,9}$")
 _AMOUNT_RE = re.compile(r"^(\$)?(\d{1,12}(?:\.\d{1,6})?)(sh)?$")
 FINAL = ("done", "nodata", "error")
 MAX_RESULTS = 200  # portfolios kept per day (LRU)
+RETRY_GAP = 3  # s before a verdict that failed or found no model free may be asked for again
+LOCAL_AI_SLOTS = 1  # portfolio verdicts on the local model at once (the next ones go to Gemini, then Quick)
 
 
 class PortfolioError(ValueError):
@@ -149,7 +152,9 @@ def _benchmarks():
 class PortfolioAnalyzer:
     """Rolls today's ticker analyses (``jobs``, a ui.jobs.JobManager) up into portfolio X-rays.
 
-    ``llm`` / ``gemini``: the AI overview's backends (the local model first, Gemini when it is down); None = off.
+    ``llm`` / ``gemini``: the AI overview's backends; None = off. Each verdict is admitted by the ticker overviews'
+    inference queue (``jobs.inference``, ui/inference_queue.py): the local model up to its rate, then Gemini within its
+    quota, else the rule-based Quick verdict (ui/quick.py) with ↻ Retry AI.
     ``benchmarks()`` → ``[(label, cagr %), ...]`` for the donut, fetched once a day.
     ``plot`` draws the donut: ``plot(weights, wm, benchmark_returns, out_dir, filename) → (path, timings)``."""
 
@@ -166,7 +171,7 @@ class PortfolioAnalyzer:
         self._results = collections.OrderedDict()  # key → {"result", "ai", "prompt"}
         self._bench = None
         self._bench_lock = threading.Lock()
-        self._ai_gate = threading.Semaphore(1)  # one portfolio overview at a time (the ticker overviews come first)
+        self._ai_pending = collections.Counter()  # visitor (None off --public) → their overviews queued or running
         self._backtester = backtester  # ui.backtest.Backtester, made on the first "5Y backtest"
 
     @property
@@ -268,7 +273,7 @@ class PortfolioAnalyzer:
         with self._lock:
             if self._roll() == day:
                 self._results[key] = {"result": result, "prompt": prompt, "ai": None, "weights": dict(weights),
-                                      "entries": entries, "summary": summary}
+                                      "entries": entries, "summary": summary, "quick": self._quick(wm, weights)}
                 while len(self._results) > MAX_RESULTS:
                     self._results.popitem(last=False)
         return result
@@ -350,28 +355,85 @@ class PortfolioAnalyzer:
         return {"prompt": text, "words": len(text.split()), "ai": state}
 
     # ── AI overview ──────────────────────────────────────────────────────────
-    def request_ai(self, key):
-        """The portfolio verdict of today's X-ray ``key``: starts it on the first request, then reports progress
-        (``queued`` | ``running`` with the text so far) until it is ``done`` | ``error`` | ``unavailable``."""
+    def request_ai(self, key, client=None):
+        """The portfolio verdict of today's X-ray ``key``: admits it on the first request (the inference queue: local,
+        Gemini or none), then reports progress (``queued`` | ``running`` with the text so far) until it is ``done`` |
+        ``error`` | ``unavailable``. Without a verdict (no model free, or it failed) the view carries the Quick verdict
+        (``fallback: quick``) and ``retry_after``. ``busy`` (``reason``, ``retry_after``) while this visitor
+        (``client``) has another portfolio's verdict queued or being written."""
         if not self.ai_enabled:
             return {"status": "unavailable", "error": "AI overview disabled"}
         with self._lock:
-            self._roll()
-            kept = self._results.get(key)
-            if kept is None:
-                return {"status": "error", "need_analysis": True,
-                        "error": "no portfolio analysis for this key today — analyze it again"}
-            ai = kept["ai"]
-            if ai is None or (ai["status"] in ("error", "unavailable") and ai.get("retry", True)
-                              and self._clock() - ai.get("finished", 0) > 3):
-                ai = kept["ai"] = {"status": "queued", "text": "", "started": self._clock()}
-                threading.Thread(target=self._run_ai, args=(kept,), name=f"portfolio-ai-{key}", daemon=True).start()
-            return self._ai_view(ai)
+            kept, out = self._ai_start(key, client)
+            if out is not None:
+                return out
+        # the local model's status: a network probe (cached 15 s) — outside the lock, as the ticker overviews do
+        local_ok = self._local_ok()
+        local_pending = self.jobs.local_pending()
+        with self._lock:
+            kept, out = self._ai_start(key, client)  # another request may have started it while the probe ran
+            if out is not None:
+                return out
+            now = self._clock()
+            route, wait = self.jobs.inference.admit("PORTFOLIO", local_ok, local_pending, outside_slots=LOCAL_AI_SLOTS)
+            if route is None:
+                offline = not local_ok and self.gemini is None
+                kept["ai"] = {"status": "unavailable", "reason": "offline" if offline else "busy", "text": "",
+                              "error": "local model unavailable" if offline else "AI overviews are at capacity right now",
+                              "retry_at": now + wait, "finished": now}
+                self._stat("quick", kept["ai"]["reason"])
+            else:
+                kept["ai"] = {"status": "queued", "text": "", "started": now, "backend": route}
+                self._ai_pending[client] += 1
+                threading.Thread(target=self._run_ai, args=(kept, client, route), name=f"portfolio-ai-{key}",
+                                 daemon=True).start()
+            return self._ai_view(kept["ai"], kept)
 
-    def _ai_view(self, ai):
+    def _ai_start(self, key, client):
+        """Lock held → ``(kept, None)`` when a new verdict may be admitted for ``key``, else ``(kept, view)``."""
+        self._roll()
+        kept = self._results.get(key)
+        if kept is None:
+            return None, {"status": "error", "need_analysis": True,
+                          "error": "no portfolio analysis for this key today — analyze it again"}
+        ai = kept["ai"]
+        if not (ai is None or (ai["status"] in ("error", "unavailable") and ai.get("retry", True)
+                               and self._clock() - ai.get("finished", 0) >= RETRY_GAP)):
+            return kept, self._ai_view(ai, kept)
+        # Each weighting is its own key: without this one visitor could start a model run for every portfolio
+        # they make up (the inference queue then gives the visitors after them the Quick verdict)
+        if client is not None and self._ai_pending[client]:
+            return kept, {"status": "busy", "reason": "visitor_busy", "retry_after": 10,
+                          "error": "one portfolio AI overview at a time per visitor"}
+        return kept, None
+
+    def _local_ok(self):
+        if self.llm is None:
+            return False
+        try:
+            return bool(self.llm.status().get("available"))
+        except Exception:  # noqa: BLE001 — counts as down: Gemini, else the Quick verdict
+            return False
+
+    @staticmethod
+    def _quick(wm, weights):
+        try:
+            from ui.quick import portfolio_overview
+            return portfolio_overview(wm, weights)
+        except Exception as ex:  # noqa: BLE001 — the page shows the error line instead
+            print(f"⚠️  quick portfolio verdict: {type(ex).__name__}: {ex}")
+            return None
+
+    def _stat(self, route, reason):
+        """Where the visitor's verdict came from, on the stats page's AI routes (with the ticker overviews)."""
+        stats = getattr(self.jobs, "stats", None)
+        if stats is not None:
+            stats.ai_route("PORTFOLIO", route, reason)
+
+    def _ai_view(self, ai, kept=None):
         """What the page shows: status and phase, the verdict so far and the generation metrics (TTFT, tok/s,
-        tokens, thinking, total time — the ticker overview's metrics bar)."""
-        out = {k: ai.get(k) for k in ("status", "error", "model", "backend", "phase", "reasoning")}
+        tokens, thinking, total time — the ticker overview's metrics bar); without a verdict, the Quick one."""
+        out = {k: ai.get(k) for k in ("status", "error", "model", "backend", "phase", "reasoning", "reason")}
         text = ai.get("text") or ""
         out["text"] = text
         out.update(parse_verdict(text))
@@ -380,64 +442,66 @@ class PortfolioAnalyzer:
             # the clock runs from the request (queue wait and prompt processing included), like the ticker's
             metrics["elapsed_s"] = round(self._clock() - ai["started"], 1)
         out["metrics"] = metrics
+        if ai["status"] in ("error", "unavailable"):
+            ready = max(ai.get("retry_at", 0), ai.get("finished", 0) + RETRY_GAP)
+            out["retry_after"] = max(0, math.ceil(ready - self._clock()))
+            if kept is not None and kept.get("quick"):
+                out.update(fallback="quick", quick=kept["quick"])
         return out
 
-    def _client(self):
-        """The backend for the next overview: the local model while it answers, else Gemini within its quota."""
-        if self.llm is not None:
-            try:
-                if self.llm.status().get("available"):
-                    return self.llm, "local"
-            except Exception:  # noqa: BLE001 — try Gemini
-                pass
-        if self.gemini is not None:
-            budget = getattr(self.gemini, "budget", None)
-            if budget is None or budget.try_acquire("PORTFOLIO"):
-                return self.gemini, "gemini"
-        return None, None
+    def _run_ai(self, kept, client, route):
+        try:
+            self._write_ai(kept, route)
+        except Exception as e:  # noqa: BLE001 — never leave the verdict queued
+            print(f"⚠️  portfolio AI ({route}): {type(e).__name__}", file=sys.stderr)
+            kept["ai"].update(status="error", error="the AI overview failed", finished=self._clock(), phase=None)
+        finally:
+            self.jobs.inference.finished(route)
+            with self._lock:
+                self._ai_pending[client] -= 1
+                if self._ai_pending[client] <= 0:
+                    del self._ai_pending[client]
+            status = kept["ai"]["status"]
+            self._stat(route if status == "done" else "quick", status)
 
-    def _run_ai(self, kept):
+    def _write_ai(self, kept, route):
         ai = kept["ai"]
-        with self._ai_gate:
-            client, backend = self._client()
-            if client is None:
-                ai.update(status="unavailable", error="AI overviews are unavailable right now — try again shortly",
-                          finished=self._clock())
-                return
-            ai.update(status="running", backend=backend, phase="connecting")
-            parts = []
-            waited = self._clock() - ai["started"]  # queued behind another portfolio's overview
+        client = self.llm if route == "local" else self.gemini
+        ai.update(status="running", phase="connecting")
+        parts = []
+        waited = self._clock() - ai["started"]
 
-            def timed(m):
-                m = dict(m or {})
-                for k in ("ttft_s", "elapsed_s"):  # from the request, as the page's clock runs
-                    if isinstance(m.get(k), (int, float)):
-                        m[k] = round(m[k] + waited, 2 if k == "ttft_s" else 1)
-                return m
+        def timed(m):
+            m = dict(m or {})
+            for k in ("ttft_s", "elapsed_s"):  # from the request, as the page's clock runs
+                if isinstance(m.get(k), (int, float)):
+                    m[k] = round(m[k] + waited, 2 if k == "ttft_s" else 1)
+            return m
 
-            def on_delta(reasoning, content, metrics):
-                ai["metrics"] = timed(metrics)
-                if reasoning and not parts:
-                    ai["phase"] = "thinking"
-                if content:
-                    ai["phase"] = "writing"
-                    parts.append(content)
-                    ai["text"] = "".join(parts)
+        def on_delta(reasoning, content, metrics):
+            ai["metrics"] = timed(metrics)
+            if reasoning and not parts:
+                ai["phase"] = "thinking"
+            if content:
+                ai["phase"] = "writing"
+                parts.append(content)
+                ai["text"] = "".join(parts)
 
-            def on_rewind():
-                parts.clear()
-                ai["text"] = ""
+        def on_rewind():
+            parts.clear()
+            ai["text"] = ""
 
-            try:
-                text, meta = client.generate(kept["prompt"], on_delta=on_delta, on_rewind=on_rewind)
-            except Exception as e:  # noqa: BLE001 — shown on the page; a retry may work
-                from ui.llm import public_error
-                ai.update(status="error", error=public_error(e), finished=self._clock())
-                return
-            from ui.llm import strip_thinking
-            ai["text"] = strip_thinking(text)
-            parsed = parse_verdict(ai["text"])
-            ok = bool(parsed["verdict"] or parsed["bull"] or parsed["bear"])
-            ai.update(status="done" if ok else "error", model=meta.get("model"), finished=self._clock(),
-                      error=None if ok else "the model returned no verdict", phase=None,
-                      metrics=timed(meta.get("metrics")), reasoning=meta.get("reasoning"))
+        try:
+            text, meta = client.generate(kept["prompt"], on_delta=on_delta, on_rewind=on_rewind)
+        except Exception as e:  # noqa: BLE001 — shown on the page with the Quick verdict; a retry may work
+            from ui.llm import LLMError, public_error
+            print(f"⚠️  portfolio AI ({route}): {e if isinstance(e, LLMError) else type(e).__name__}", file=sys.stderr)
+            ai.update(status="error", error=public_error(e), finished=self._clock(), phase=None)
+            return
+        from ui.llm import strip_thinking
+        ai["text"] = strip_thinking(text)
+        parsed = parse_verdict(ai["text"])
+        ok = bool(parsed["verdict"] or parsed["bull"] or parsed["bear"])
+        ai.update(status="done" if ok else "error", model=meta.get("model"), finished=self._clock(),
+                  error=None if ok else "the model returned no verdict", phase=None,
+                  metrics=timed(meta.get("metrics")), reasoning=meta.get("reasoning"))

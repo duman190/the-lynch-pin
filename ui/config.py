@@ -175,7 +175,7 @@ class Settings:
     fmp_limit: int = field(default_factory=lambda: _env_int("LYNCH_UI_FMP_LIMIT", 240))
     # --public: cold lookups one visitor (IP; IPv6 /64) may have running or queued at once. 2 of the ~160 a minute
     # the workers manage (2026-10-24) still leaves room for dozens of visitors at once
-    visitor_analyses: int = field(default_factory=lambda: _env_int("LYNCH_UI_VISITOR_ANALYSES", 2))
+    visitor_analyses: int = field(default_factory=lambda: _env_int("LYNCH_UI_VISITOR_ANALYSES", 4))
     # Tickers cached per day: 2500 is about what the AI writes in a day at full load before Gemini's daily cap runs
     # out (39 overviews a minute, 24 local at the old default watermark + 15 Gemini, for 975 / 15 = 65 minutes). An
     # entry is ~35 KB of RAM with its AI overview (~21 KB without), so 2500 cost ~85 MB (measured: server RSS +80 MB over 500, and cold lookups

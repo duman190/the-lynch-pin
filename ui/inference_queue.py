@@ -13,6 +13,9 @@ rate over the last minute:
                                ↻ Retry AI button; ``retry_after`` says when a slot frees up.
 
 A local model that is offline counts as full, so its share goes to Gemini; with neither, the Quick overview.
+The Portfolio Analyzer's verdicts (ui/portfolio.py) are admitted here too, in the same window and against the same
+backlog, but written outside the JobManager (``outside_slots``): one at a time on the local model (a portfolio prompt
+carries every position's brief), the next ones on Gemini, then the Quick overview. They count until ``finished``.
 The nightly pre-cache (``warm``) goes to its own model (--cache-llm-url: "cache") while that one answers, outside the
 window: it loads another model, not the online one. Otherwise it uses the local model and is never paused by the
 window (it runs one ticker at a time); those requests still count, so visitors see the load. It never uses Gemini.
@@ -34,6 +37,7 @@ class InferenceQueue:
         self._lock = threading.Lock()
         self._local = collections.deque()   # local admissions in the last minute
         self._paused = collections.deque()  # requests turned away in the last minute
+        self._outside = collections.Counter()  # route → admitted overviews written outside the JobManager, under way
         self.counts = collections.Counter()  # since start: local / gemini / paused
 
     @property
@@ -45,28 +49,43 @@ class InferenceQueue:
             while q and q[0] <= now - self.WINDOW:
                 q.popleft()
 
-    def admit(self, symbol, local_ok, local_pending, warm=False, cache_ok=False):
+    def admit(self, symbol, local_ok, local_pending, warm=False, cache_ok=False, outside_slots=None):
         """Route one new AI overview → ``(route, retry_after)``: route is "local", "gemini", "cache" or None (paused).
 
-        ``local_ok``: the local model answers its status probe. ``local_pending``: local overviews queued or being
-        written right now. ``cache_ok``: the pre-cache's own model answers its probe (only used with ``warm``)."""
+        ``local_ok``: the local model answers its status probe. ``local_pending``: the JobManager's local overviews
+        queued or being written right now (the outside ones under way are added here). ``cache_ok``: the pre-cache's
+        own model answers its probe (only used with ``warm``). ``outside_slots``: set for an overview written outside
+        the JobManager — local only while fewer than this many outside ones are on it; once admitted it counts as
+        under way until ``finished(route)``."""
         with self._lock:
             now = self._clock()
             self._prune(now)
             if warm and cache_ok:
                 self.counts["cache"] += 1
                 return "cache", 0
-            if local_ok and (warm or (len(self._local) < self.low and local_pending < self.low)):
+            local_pending += self._outside["local"]
+            room = outside_slots is None or self._outside["local"] < outside_slots
+            if local_ok and room and (warm or (len(self._local) < self.low and local_pending < self.low)):
                 self._local.append(now)
-                self.counts["local"] += 1
-                return "local", 0
+                return self._admitted("local", outside_slots)
             if not warm and self.budget is not None and self.budget.try_acquire(symbol):
-                self.counts["gemini"] += 1
-                return "gemini", 0
+                return self._admitted("gemini", outside_slots)
             if not warm:
                 self._paused.append(now)
                 self.counts["paused"] += 1
             return None, self._retry_after(now, local_ok)
+
+    def _admitted(self, route, outside_slots):
+        """Lock held."""
+        self.counts[route] += 1
+        if outside_slots is not None:
+            self._outside[route] += 1
+        return route, 0
+
+    def finished(self, route):
+        """An outside overview admitted to ``route`` (``admit(..., outside_slots=n)``) is done."""
+        with self._lock:
+            self._outside[route] = max(0, self._outside[route] - 1)
 
     def _retry_after(self, now, local_ok):
         """Lock held: seconds until a new request would likely be admitted."""

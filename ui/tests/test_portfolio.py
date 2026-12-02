@@ -236,6 +236,91 @@ def test_ai_metrics_while_running(settings, jm):
     assert wait_ai(pf, r["key"])["status"] == "done"
 
 
+class Budget:
+    """ui.gemini.GeminiBudget's face to the inference queue: ``rpm`` requests, then none."""
+    def __init__(self, rpm):
+        self.rpm, self.used = rpm, 0
+
+    def try_acquire(self, symbol):
+        if self.used >= self.rpm:
+            return False
+        self.used += 1
+        return True
+
+    def retry_after(self):
+        return 42
+
+    def status(self):
+        return {"rpm": self.rpm, "used": self.used}
+
+
+def gated(gate):
+    class Slow(FakeLLM):
+        def generate(self, prompt, *a, **kw):
+            gate.wait(5)
+            return super().generate(prompt, *a, **kw)
+    return Slow()
+
+
+def test_ai_joins_the_ticker_inference_queue(settings, jm, monkeypatch):
+    """A verdict is admitted like a ticker overview: one at a time on the local model, the next ones on Gemini within
+    its quota, then the rule-based Quick verdict with retry_after. Nothing caps the visitors in all; a visitor may
+    have one verdict queued or being written (each weighting is its own key)."""
+    from ui import portfolio
+    gate = threading.Event()
+    llm, gemini = gated(gate), gated(gate)
+    monkeypatch.setattr(jm.inference, "budget", Budget(2))
+    pf = PortfolioAnalyzer(settings, jm, llm=llm, gemini=gemini, benchmarks=lambda: BENCH, plot=fake_plot([]))
+    keys = [run(pf, parse_positions(f"MSFT:{w},AAPL:{100 - w}", "pct"))["key"] for w in (60, 50, 40, 30)]
+    first = pf.request_ai(keys[0], client="203.0.113.1")
+    assert first["status"] in ("queued", "running") and first["backend"] == "local"
+    busy = pf.request_ai(keys[1], client="203.0.113.1")
+    assert busy["status"] == "busy" and busy["reason"] == "visitor_busy" and busy["retry_after"] > 0
+    assert pf.request_ai(keys[0], client="203.0.113.1")["status"] in ("queued", "running")  # its own: progress
+    assert pf.request_ai(keys[1], client="203.0.113.2")["backend"] == "gemini"  # the local model is writing one
+    assert pf.request_ai(keys[2], client="203.0.113.3")["backend"] == "gemini"
+    assert jm.inference._outside == {"local": 1, "gemini": 2}  # the ticker overviews see the local backlog
+    quick = pf.request_ai(keys[3], client="203.0.113.4")  # Gemini's minute is used up too
+    assert quick["status"] == "unavailable" and quick["fallback"] == "quick" and quick["reason"] == "busy"
+    assert quick["retry_after"] >= portfolio.RETRY_GAP and "weighted PEG" in quick["quick"]["verdict"]
+    assert quick["quick"]["bull"] and quick["quick"]["bear"]
+    assert jm.inference.counts == {"local": 1, "gemini": 2, "paused": 1}
+    gate.set()
+    for k in keys[:3]:
+        ai = wait_ai(pf, k)
+        assert ai["status"] == "done" and "fallback" not in ai
+    t0 = time.time()
+    while pf._ai_pending:
+        assert time.time() - t0 < 5
+        time.sleep(0.02)
+    assert jm.inference._outside == {"local": 0, "gemini": 0}
+    assert len(llm.prompts) == 1 and len(gemini.prompts) == 2
+    monkeypatch.setattr(portfolio, "RETRY_GAP", 0)  # ↻ Retry AI once the countdown is over: the local model is free
+    assert pf.request_ai(keys[3], client="203.0.113.4")["backend"] == "local"
+    assert wait_ai(pf, keys[3])["status"] == "done" and len(llm.prompts) == 2
+
+
+def test_ai_backlog_counts_for_the_tickers(settings, jm):
+    """A portfolio verdict on the local model takes one of the ticker overviews' places, and a failed one leaves the
+    Quick verdict with ↻ Retry AI."""
+    from ui.inference_queue import InferenceQueue
+    q = InferenceQueue(2)
+    assert q.admit("PORTFOLIO", True, 0, outside_slots=1) == ("local", 0)
+    assert q.admit("PORTFOLIO", True, 0, outside_slots=1)[0] is None  # one verdict at a time on the local model
+    assert q.admit("MSFT", True, 1)[0] is None  # 1 ticker + 1 verdict pending = the low watermark
+    q.finished("local")
+    assert q.admit("MSFT", True, 1) == ("local", 0)
+
+    class Broken(FakeLLM):
+        def generate(self, prompt, *a, **kw):
+            raise RuntimeError("boom")
+    pf = PortfolioAnalyzer(settings, jm, llm=Broken(), benchmarks=lambda: BENCH, plot=fake_plot([]))
+    r = run(pf, parse_positions("MSFT:60,AAPL:40", "pct"))
+    ai = wait_ai(pf, r["key"])
+    assert ai["status"] == "error" and ai["fallback"] == "quick" and ai["quick"]["verdict"]
+    assert 0 < ai["retry_after"] <= 3 and jm.inference._outside["local"] == 0
+
+
 def test_portfolio_deep_dive(settings, jm):
     pf = PortfolioAnalyzer(settings, jm, llm=FakeLLM(), benchmarks=lambda: BENCH, plot=fake_plot([]))
     assert pf.deep_dive("0123456789abcdef") is None
@@ -267,7 +352,9 @@ def test_ai_off_and_unavailable(settings, jm):
             return {"available": False}
     pf = PortfolioAnalyzer(settings, jm, llm=Down(), benchmarks=lambda: BENCH, plot=fake_plot([]))
     r = run(pf, parse_positions("MSFT:100", "pct"))
-    assert wait_ai(pf, r["key"])["status"] == "unavailable"
+    ai = wait_ai(pf, r["key"])  # no model up: the Quick verdict
+    assert ai["status"] == "unavailable" and ai["reason"] == "offline" and ai["fallback"] == "quick"
+    assert ai["quick"]["verdict"] and ai["retry_after"] > 0
 
 
 # ── HTTP ────────────────────────────────────────────────────────────────────
@@ -318,6 +405,35 @@ def test_api_end_to_end(api, capsys):
     log = capsys.readouterr().err
     assert "/api/portfolio?…" in log and "/api/portfolio/deepdive?…" in log and "GET /?… " in log
     assert "4300" not in log  # amounts never reach the access log
+
+
+def test_api_visitor_busy_ai_is_a_429_with_retry_after(settings, jm):
+    """--public: a visitor's second portfolio verdict waits for their first (the page asks again after Retry-After)."""
+    settings.public = True
+    gate = threading.Event()
+    pf = PortfolioAnalyzer(settings, jm, llm=gated(gate), benchmarks=lambda: BENCH, plot=fake_plot([]))
+    keys = [run(pf, parse_positions(spec, "pct"))["key"] for spec in ("MSFT:60,AAPL:40", "MSFT:50,AAPL:50")]
+    httpd = PortalServer(("127.0.0.1", 0), make_handler(PortalApp(settings, jobs=jm, portfolio=pf)))
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+
+    def ask(key, ip):
+        c = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=10)
+        c.request("GET", f"/api/portfolio/ai?k={key}", headers={"Host": "lynch.example.com", "CF-Connecting-IP": ip})
+        r = c.getresponse()
+        body = json.loads(r.read())
+        c.close()
+        return r, body
+    try:
+        r, body = ask(keys[0], "203.0.113.5")
+        assert r.status == 200 and body["status"] in ("queued", "running")
+        r, body = ask(keys[1], "203.0.113.5")
+        assert r.status == 429 and r.getheader("Retry-After") == "10" and body["reason"] == "visitor_busy"
+        r, body = ask(keys[1], "198.51.100.7")  # another visitor: no cap in all (here the Quick verdict: no Gemini)
+        assert r.status == 200 and body["status"] == "unavailable" and body["fallback"] == "quick"
+    finally:
+        gate.set()
+        httpd.shutdown()
+        httpd.server_close()
 
 
 @pytest.mark.parametrize("path,status", [

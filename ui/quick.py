@@ -347,3 +347,100 @@ def profile_from_info(info):
         if v is not None:
             out[k] = v
     return out
+
+
+# ── Quick portfolio verdict ─────────────────────────────────────────────────
+# The Portfolio Analyzer's stand-in for its AI verdict (no model free, or it failed): the verdict's three parts from
+# the X-ray's weighted metrics, by the ticker rules above plus these.
+PORTFOLIO_RULES = {
+    "peg_cheap": 1.0,      # weighted PEG at or below this: cheap for its growth
+    "peg_fair": 1.5,       # ...at or below this: fairly priced (above, up to RULES["peg"]: fully priced)
+    "top_weight": 0.25,    # one position above this share of the portfolio: concentrated
+    "min_positions": 5,    # fewer positions than this: concentrated
+    "coverage": 0.8,       # less of the weight than this with GARP data: the numbers leave part of it out
+}
+
+
+def portfolio_overview(m, weights=None):
+    """The Quick portfolio verdict → ``{"verdict", "bull", "bear"}`` (the AI verdict's parts, as parse_verdict gives
+    them) from ``m``, engine/portfolio.py's weighted metrics, and ``weights`` (ticker → share of the portfolio)."""
+    r, pr = RULES, PORTFOLIO_RULES
+    peg, dev, g, trend = (_num(m.get(k)) for k in ("PEG", "Dev_SD", "Growth", "Trend"))
+    bull_roi, base, bear_roi = (_num(m.get(k)) for k in ("Bull", "Base", "Bear"))
+    grade, rating = m.get("IncomeGrade"), m.get("CreditRating")
+    bull, bear = [], []
+
+    if peg is None:
+        verdict = "Not enough valuation data to price this portfolio"
+    elif peg <= pr["peg_cheap"]:
+        verdict = f"Cheap for its growth: a weighted PEG of {peg:.2f}"
+    elif peg <= pr["peg_fair"]:
+        verdict = f"Fairly priced for its growth: a weighted PEG of {peg:.2f}"
+    elif peg < r["peg"]:
+        verdict = f"Fully priced: a weighted PEG of {peg:.2f}"
+    else:
+        verdict = f"Expensive for its growth: a weighted PEG of {peg:.2f}"
+    if peg is not None and g is not None:
+        verdict += f" on {g:.1f}%/yr expected EPS growth"
+    if base is not None:
+        verdict += f", with a base case of {base:.1f}%/yr over 5 years"
+        if bull_roi is not None and bear_roi is not None:
+            verdict += f" (bull {bull_roi:.1f}%, bear {bear_roi:.1f}%)"
+    verdict += "."
+
+    if base is not None:
+        if base >= r["base_roi"]:
+            bull.append(f"The base case, {base:.1f}%/yr, clears the ~{r['base_roi']:.0f}% hurdle of an index fund.")
+        else:
+            bear.append(f"The base case, {base:.1f}%/yr, is below the ~{r['base_roi']:.0f}% hurdle: an index fund may "
+                        f"do as well.")
+    if bear_roi is not None:
+        if bear_roi >= 0:
+            bull.append(f"Even the bear case makes money: {bear_roi:.1f}%/yr.")
+        else:
+            bear.append(f"The bear case loses money: {bear_roi:.1f}%/yr over 5 years.")
+    if peg is not None:
+        if peg <= pr["peg_fair"]:
+            bull.append(f"A weighted PEG of {peg:.2f} pays a fair price for the growth.")
+        elif peg >= r["peg"]:
+            bear.append(f"A weighted PEG of {peg:.2f} (≥ {r['peg']}) is expensive even after paying for the growth.")
+    if dev is not None:
+        if dev < 0:
+            bull.append(f"PEGs sit {-dev:.2f} SD below the positions' own 5Y means: mean reversion works for the "
+                        f"multiples.")
+        elif dev > r["dev_sd"]:
+            bear.append(f"PEGs sit {dev:.2f} SD above the positions' own 5Y means: mean reversion works against "
+                        f"the multiples.")
+    if g is not None and g > r["growth"]:
+        bear.append(f"Expected growth of {g:.1f}%/yr for 5 years (above {r['growth']:.0f}%) is hard to sustain.")
+    read = trend_vs_forecast(g, trend)
+    if read in ("in line", "slower", "sharp slowdown", "re-acceleration", "turnaround"):
+        (bull if read in ("in line", "slower") else bear).append(
+            f"The weighted EPS trend is {trend:+.1f}%/yr, so the {g:.1f}%/yr growth forecast is {TREND_READS[read]}.")
+    if grade in INCOME_SCALE:
+        if grade in _WEAK_GRADES:
+            bear.append(f"Weighted income grade {grade}: the holdings are not converting growth into profit.")
+        elif _below(grade, r["income_min"], INCOME_SCALE):
+            bear.append(f"Weighted income grade {grade} (below {r['income_min']}): the income statements are subpar.")
+        else:
+            bull.append(f"Weighted income grade {grade}: the income statements turn growth into profit.")
+    if rating in CREDIT_SCALE:
+        if rating in _JUNK:
+            bear.append(f"Weighted credit rating {rating} (junk): debt can squeeze the equity in a downturn.")
+        elif _below(rating, r["credit_min"], CREDIT_SCALE):
+            bear.append(f"Weighted credit rating {rating} (below {r['credit_min']}): balance-sheet risk.")
+        else:
+            bull.append(f"Weighted credit rating {rating}: strong balance sheets.")
+    w = {t: _num(v) for t, v in (weights or {}).items() if _num(v)}
+    if w:
+        top = max(w, key=w.get)
+        if w[top] > pr["top_weight"]:
+            bear.append(f"Concentrated: {top} is {w[top] * 100:.0f}% of the portfolio, so its results drive the whole.")
+        elif len(w) < pr["min_positions"]:
+            bear.append(f"Only {len(w)} positions: one miss moves the whole portfolio.")
+    cov = _num(m.get("Coverage"))
+    if cov is not None and cov < pr["coverage"]:
+        bear.append(f"Only {cov * 100:.0f}% of the portfolio's weight has GARP data: these numbers leave the rest out.")
+    return {"verdict": verdict,
+            "bull": " ".join(bull) or "Nothing stands out on the upside by these rules.",
+            "bear": " ".join(bear) or "Nothing stands out on the downside by these rules."}
