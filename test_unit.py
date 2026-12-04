@@ -152,13 +152,44 @@ class TestIncomeStatementGrader(unittest.TestCase):
             self.assertEqual(isg._sec_facts(engine.ticker), self._gaap())
         self.assertEqual(sec.get.call_count, 1)
 
-    def test_grade_ticker_skips_sec_when_yahoo_is_current(self):
+    def test_grade_ticker_keeps_yahoo_when_sec_has_nothing_newer(self):
+        """SEC is asked every time (a just-reported quarter no longer shows up as an EPS-only Yahoo column)."""
         from engine import income_statement_grader as isg
         t = MagicMock(quarterly_income_stmt=self._qinc(stub=False))
-        with patch.object(isg, '_sec_facts') as sec:
+        with patch.object(isg, '_sec_facts', return_value=self._gaap()) as sec:
             g = isg.grade_ticker(t)
-        sec.assert_not_called()
+        sec.assert_called_once()
         self.assertEqual((g['quarter'], g['source']), ('2026-09-30', 'Yahoo'))
+        items = {label: growth for label, growth, _ in g['items']}
+        self.assertAlmostEqual(items['Revenue'], 130 / 105 - 1)  # Yahoo's, not SEC's 140
+
+    def test_grade_ticker_takes_eps_growth_from_sec_when_yahoo_lists_none(self):
+        """Yahoo's statements lost their EPS rows (Dec 2026): EPS growth of the quarter Yahoo grades, from SEC."""
+        from engine import income_statement_grader as isg
+        t = MagicMock(quarterly_income_stmt=self._qinc(stub=False).drop('Diluted EPS'))
+        with patch.object(isg, '_sec_facts', return_value=self._gaap()):
+            g = isg.grade_ticker(t)
+        self.assertEqual((g['quarter'], g['source']), ('2026-09-30', 'Yahoo'))
+        items = {label: growth for label, growth, _ in g['items']}
+        self.assertAlmostEqual(items['EPS'], 1.6 / 1.1 - 1)
+        with patch.object(isg, '_sec_facts', return_value={}):  # no SEC filer: no EPS line, as before
+            self.assertIsNone({k: v for k, v, _ in isg.grade_ticker(t)['items']}['EPS'])
+
+    def test_sec_eps_quarters_derive_the_fiscal_q4(self):
+        """A 10-K reports Q4 only inside its year: the year's EPS less the 9 months to Q3 (AAPL's September)."""
+        from engine.income_statement_grader import _sec_eps_quarters
+
+        def fact(form, start, end, val, filed='2026-11-03'):
+            return {'form': form, 'start': start, 'end': end, 'val': val, 'filed': filed}
+        gaap = {'EarningsPerShareDiluted': {'units': {'USD/shares': [
+            fact('10-Q', '2026-03-29', '2026-06-27', 2.02), fact('10-Q', '2025-09-28', '2026-06-27', 6.88),
+            fact('10-K', '2025-09-28', '2026-09-26', 8.98),
+            fact('10-K', '2024-09-29', '2025-09-27', 7.46), fact('10-Q', '2024-09-29', '2025-06-28', 5.62)]}}}
+        q = _sec_eps_quarters(gaap)
+        self.assertAlmostEqual(q[pd.Timestamp('2026-09-26')], 2.10)
+        self.assertAlmostEqual(q[pd.Timestamp('2025-09-27')], 1.84)
+        self.assertEqual(q[pd.Timestamp('2026-06-27')], 2.02)  # a 10-Q quarter as filed
+        self.assertEqual(len(q), 3)
 
 
 # ─── engine/balance_sheet_grader.py ───
@@ -2534,6 +2565,38 @@ class TestEpsTrend(unittest.TestCase):
         sec = [('2021-12-26', -51.06, '2024-02-27'), ('2022-12-25', -44.41, '2025-02-26')]
         pts, _ = self._engine(self.FY, q, sec)._annual_eps_points()
         self.assertEqual([str(d.date()) for d, _ in pts], list(self.FY))
+
+    def _no_eps(self, sec, splits=None, info=None):
+        """Yahoo's statements since Dec 2026: no EPS (or share) rows at all."""
+        engine = self._engine({}, {}, sec, splits)
+        engine.ticker.income_stmt = engine.ticker.quarterly_income_stmt = pd.DataFrame(
+            {pd.Timestamp('2025-12-31'): [100.0]}, index=['Total Revenue'])
+        engine.info = info or {}
+        return engine
+
+    SEC_YEARS = [('2021-12-31', 10.0, '2022-02-15'), ('2022-12-31', 2.0, '2025-02-14'),
+                 ('2023-12-31', 3.0, '2025-02-14'), ('2024-12-31', 4.0, '2025-02-14'), ('2025-12-31', 5.0, '2026-02-14')]
+    SPLIT = pd.Series([10.0], index=pd.DatetimeIndex(['2023-06-10'], tz='America/New_York'))
+    QUOTE = {'trailingEps': 5.8, 'mostRecentQuarter': int(pd.Timestamp('2026-06-30').timestamp())}
+
+    def test_sec_years_and_the_quotes_ttm_when_yahoo_lists_no_eps(self):
+        """The SEC 10-K years as filed (split-adjusted: 2021's 10.0 before a 10:1 split is 1.0) and the
+        quote's trailing EPS at its latest quarter."""
+        pts, period = self._no_eps(self.SEC_YEARS, self.SPLIT, self.QUOTE)._annual_eps_points()
+        self.assertEqual(period, 4)
+        self.assertEqual([(str(d.date()), round(v, 2)) for d, v in pts],
+                         [('2022-12-31', 2.0), ('2023-12-31', 3.0), ('2024-12-31', 4.0), ('2025-12-31', 5.0),
+                          ('2026-06-30', 5.8)])
+        pts, _ = self._no_eps(self.SEC_YEARS, self.SPLIT)._annual_eps_points()  # no TTM in the quote: 5 years
+        self.assertEqual([round(v, 2) for _, v in pts], [1.0, 2.0, 3.0, 4.0, 5.0])
+        self.assertIsNone(self._no_eps(None, info=self.QUOTE)._trailing_eps_trend())  # no SEC filer: no trend
+
+    def test_peg_history_anchor_from_sec_when_yahoo_lists_no_eps(self):
+        """The PEG history's split-adjusted anchor: Yahoo's 4 fiscal years, now from SEC, plus the quote's TTM."""
+        ttm = self._no_eps(self.SEC_YEARS, self.SPLIT, self.QUOTE)._build_ttm_eps_from_yfinance()
+        self.assertEqual([(str(d.date()), v) for d, v in ttm.items()],
+                         [('2022-12-31', 2.0), ('2023-12-31', 3.0), ('2024-12-31', 4.0), ('2025-12-31', 5.0),
+                          ('2026-06-30', 5.8)])
 
     def test_single_quarters_for_a_young_listing(self):
         q = {'2026-01-31': 0.2, '2026-04-30': 0.3, '2026-07-31': 0.4}

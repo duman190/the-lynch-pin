@@ -430,6 +430,12 @@ class LynchPinEngine:
                     if dt not in eps_points:  # don't overwrite annual
                         eps_points[dt] = val
 
+        if not eps_points:  # Yahoo lists no EPS any more (Dec 2026): its 4 years from SEC 10-Ks, the quote's TTM
+            eps_points = dict(sorted(self._sec_annual_eps().items())[-4:])
+            ttm = self._quote_ttm_eps()
+            if ttm is not None and (not eps_points or ttm[0] > max(eps_points)):
+                eps_points[ttm[0]] = ttm[1]
+
         if len(eps_points) < 2:
             return None
 
@@ -551,6 +557,13 @@ class LynchPinEngine:
         return {end: val / float(splits[splits.index > pd.Timestamp(filed)].prod())
                 for end, (val, filed) in seen.items()}
 
+    def _quote_ttm_eps(self):
+        """(latest quarter end, trailing 12-month EPS) from the Yahoo quote the engine already holds, or None."""
+        eps, mrq = (self.info or {}).get('trailingEps'), (self.info or {}).get('mostRecentQuarter')
+        if not isinstance(eps, (int, float)) or not np.isfinite(eps) or not isinstance(mrq, (int, float)):
+            return None
+        return pd.Timestamp(int(mrq), unit='s').normalize(), float(eps)
+
     def _annual_eps_points(self):
         """``(points, period_quarters)`` for ``_eps_trend``: signed 12-month diluted EPS, the last 4 fiscal
         years plus the TTM to the latest quarter when one was reported after the last fiscal year, else the
@@ -573,6 +586,13 @@ class LynchPinEngine:
         last4 = q.tail(4)
         ttm = ((last4.index[-1], float(last4.sum()))
                if len(last4) == 4 and (last4.index[-1] - last4.index[0]).days <= 300 else None)
+        sec_only = not fy and q.empty
+        if sec_only:
+            # Yahoo's statements lost every EPS and share row (Dec 2026, on every yfinance version): the SEC
+            # 10-K years as filed (split-adjusted), and the quote's trailing EPS at its latest quarter, which
+            # matched the 4 quarters' sum (MSFT 19.16, PYPL 5.24)
+            fy = self._sec_annual_eps()
+            ttm = self._quote_ttm_eps()
 
         def pick(years):
             pts = sorted(years.items())
@@ -581,7 +601,7 @@ class LynchPinEngine:
             return pts[-_TREND_POINTS:]
 
         pts = pick(fy)
-        if len(pts) < _TREND_POINTS and fy:
+        if len(pts) < _TREND_POINTS and fy and not sec_only:
             sec = self._sec_annual_eps()
             match = {s: min(fy, key=lambda d: abs((d - s).days)) for s in sec}
             match = {s: d for s, d in match.items() if abs((d - s).days) <= 20}

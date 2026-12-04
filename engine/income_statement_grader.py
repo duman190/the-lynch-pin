@@ -113,6 +113,39 @@ def _sec_quarters(gaap, tag):
     return {d: v for d, (v, _) in seen.items()}
 
 
+def _sec_eps_quarters(gaap):
+    """{quarter end: diluted EPS} of ``_sec_quarters``, plus each fiscal Q4, which a 10-K reports only inside
+    its year: the year's EPS less the 9 months to Q3 from the same start (AAPL's September quarter)."""
+    q = _sec_quarters(gaap, 'EarningsPerShareDiluted')
+    years, nine = {}, {}  # (start, end) -> (value, filed)
+    for e in gaap.get('EarningsPerShareDiluted', {}).get('units', {}).get('USD/shares') or []:
+        if not e.get('start') or not e.get('filed'):
+            continue
+        span = (pd.Timestamp(e['start']), pd.Timestamp(e['end']))
+        days = (span[1] - span[0]).days
+        into = years if e.get('form') == '10-K' and 340 <= days <= 380 else \
+            nine if e.get('form') == '10-Q' and 250 <= days <= 290 else None
+        if into is not None and (span not in into or e['filed'] > into[span][1]):
+            into[span] = (e['val'], e['filed'])
+    for (start, end), (val, _) in years.items():
+        ytd = [v for (s, e), (v, _) in nine.items() if s == start and 60 <= (end - e).days <= 120]
+        if end not in q and ytd:
+            q[end] = val - ytd[0]
+    return q
+
+
+def _sec_eps_growth(gaap, quarter):
+    """Year-over-year growth of the diluted EPS of ``quarter`` (a Yahoo date: SEC's fiscal quarter can end a few
+    days apart) from SEC filings, or None."""
+    q = _sec_eps_quarters(gaap)
+    near = [d for d in q if abs((d - quarter).days) <= 20]
+    if not near:
+        return None
+    d = min(near, key=lambda x: abs((x - quarter).days))
+    prev = _year_ago(q, d)
+    return _yoy_growth(q[d], q[prev]) if prev is not None else None
+
+
 def _sec_growths(gaap, after, yahoo_revenue):
     """(quarter, growths) from SEC filings for the newest quarter with revenue, when it
     is newer than ``after``, or None.
@@ -277,9 +310,10 @@ def grade_ticker(ticker_obj):
     """Grades a single ticker's income statement efficiency.
 
     Compares the latest reported quarter vs the same quarter last year (YoY).
-    Every line item is graded relative to revenue growth. While Yahoo lists the
-    newest quarter with EPS only, that quarter comes from the company's SEC 10-Q
-    if it has been filed; otherwise the newest quarter Yahoo has in full is graded.
+    Every line item is graded relative to revenue growth. A quarter newer than the
+    newest one Yahoo has in full comes from the company's SEC 10-Q if it has been
+    filed. Yahoo's statements carry no EPS any more (Dec 2026), so a quarter graded
+    from Yahoo takes its EPS growth from the SEC filings.
 
     Args:
         ticker_obj: yfinance Ticker object (with session)
@@ -295,12 +329,15 @@ def grade_ticker(ticker_obj):
 
         found, source = _yahoo_growths(qinc), 'Yahoo'
         graded = found[0] if found else None
-        if graded is None or max(qinc.columns) > graded:
-            yahoo_revenue = (qinc.loc['Total Revenue'].to_dict()
-                             if 'Total Revenue' in qinc.index else {})
-            sec = _sec_growths(_sec_facts(ticker_obj), graded, yahoo_revenue)
-            if sec:
-                found, source = sec, 'SEC'
+        # always asked: a just-reported quarter used to show up as an EPS-only Yahoo column, gone with its EPS
+        gaap = _sec_facts(ticker_obj)
+        yahoo_revenue = (qinc.loc['Total Revenue'].to_dict()
+                         if 'Total Revenue' in qinc.index else {})
+        sec = _sec_growths(gaap, graded, yahoo_revenue)
+        if sec:
+            found, source = sec, 'SEC'
+        elif found and found[1].get('EPS') is None:
+            found[1]['EPS'] = _sec_eps_growth(gaap, graded)
         if not found:
             return None
         quarter, growths = found
