@@ -132,6 +132,18 @@ def render(spec):
 
 
 # ── the chart's text: graphics/visualizer.py's f-strings, verbatim ─────────────
+def _trend_years(row):
+    """Whole years of EPS behind the row's trailing trend (1-5), or None when there is no trend to show. A row
+    that went through a DataFrame (main.py) carries a float (5.0) or NaN for "no trend"."""
+    try:
+        years = float(row.get('TrendYears'))
+    except (TypeError, ValueError):
+        return None
+    if not years >= 1 or str(row.get('Trend', 'N/A')) in ('N/A', 'nan', 'None'):  # NaN fails >= too
+        return None
+    return int(min(5, years + 0.5))  # nearest whole year
+
+
 def _div_pct(row):
     """The dividend yield (%) the engine included in the row's ROIs, or 0 (non-payers, older rows)."""
     try:
@@ -161,7 +173,7 @@ def chart_text(row, grade_result=None, bs_result=None, tech_result=None, edge_re
         f"- 2YFwd PE: {row.get('2YFwd', 0):>12.1f}\n"
         f"- PEG:      {current_peg:>12.2f}\n"
         f"- 5Y Growth (fwd):{row.get('5YGrowth', '0%'):>6}\n"
-        + (f"- {row['TrendYears']}Y Trend (trl):{row['Trend']:>7}\n" if row.get('TrendYears') else "")
+        + (f"- {_trend_years(row)}Y Trend (trl):{row['Trend']:>7}\n" if _trend_years(row) else "")
         + (f"- Div Yield:{row['DivYield']:>12}\n" if _div_pct(row) else "") +  # included in the ROIs
         f"- Base ROI: {row.get('Base', '0%'):>12}\n"
         f"- Bull/Bear ROI %:{_bull_bear_roi(row):>6}"  # one line, like the 6M edge's

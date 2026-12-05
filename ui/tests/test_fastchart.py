@@ -184,3 +184,15 @@ def test_analysis_uses_the_native_chart_without_the_plot_lock(tmp_path, monkeypa
     data = a.run("MSFT")
     assert data["stages"]["plot"] == "done" and data["plot_preview_url"].startswith("/plots/MSFT.jpg")
     assert os.path.exists(data["plot_file"])
+
+
+@pytest.mark.parametrize("years, trend, label", [(5.0, "36.5%", "5Y"), (4.5, "12.0%", "5Y"), (3.3, "8.1%", "3Y"),
+                                                 (4, "9.8%", "4Y"), (float("nan"), "N/A", None), (None, "N/A", None)])
+def test_trend_line_shows_whole_years_or_nothing(tmp_path, years, trend, label):
+    """Rows from main.py's DataFrame carry 5.0 or NaN: the chart says "5Y", and skips the line without a trend."""
+    row = dict(MSFT_ROW, Trend=trend, TrendYears=years)
+    text = fastchart.chart_text(row)["left_box"]
+    assert ("Trend (trl)" in text) == (label is not None) and "nan" not in text.lower()
+    if label:
+        assert f"- {label} Trend (trl):" in text
+    assert fastchart.chart_text(row)["left_box"] == _matplotlib_text(tmp_path, (row, None, None, None, None))["left_box"]
