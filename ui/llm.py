@@ -543,17 +543,14 @@ class LocalLLMClient:
 
 class CacheLLMClient(LocalLLMClient):
     """The nightly pre-cache's model (``--cache-llm-url``): ``LocalLLMClient`` on a second endpoint, by default
-    Qwen3.8-Flash-Next on Strata behind the switchboard (one request at a time, ~60 s an overview on the M6). Same
-    context, token budget, reasoning switch and timeout as the online model. No system-prompt priming: Strata's prefix
-    cache never hit on ticker prompts (``cached_tokens: 0`` even after priming), so a prime would only add prefill."""
+    Qwen3.8-Flash-Next on Splash behind the switchboard (one request at a time, ~11 s an overview on the M6). Same
+    context, token budget, reasoning switch, timeout and system-prompt priming (``cached_tokens: 288`` on Splash)
+    as the online model."""
 
     def __init__(self, settings, session=None, clock=time.monotonic):
         s = dataclasses.replace(settings, llm_base_url=settings.cache_llm_base_url.rstrip("/"),
                                 llm_model=settings.cache_llm_model, llm_parallel=1, llm_autoload=False)
         super().__init__(s, session=session, clock=clock)
-
-    def _prime(self, model, system, force=False, timeout=60):
-        return None
 
 
 # ── portal prompt ───────────────────────────────────────────────────────────

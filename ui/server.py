@@ -931,17 +931,18 @@ def parse_args(argv=None):
     p.add_argument("--lan", action="store_true", default=s.lan,
                    help="listen on all interfaces so phones on the same private network can connect")
     p.add_argument("--llm-url", default=s.llm_base_url,
-                   help="the online model's OpenAI-compatible base URL (default: port 8000 of LYNCH_SWITCHBOARD, "
-                        "Qwen3.8-27B; without it LM Studio's http://127.0.0.1:1234)")
+                   help="the online model's OpenAI-compatible base URL (default: port 8001 of LYNCH_SWITCHBOARD, "
+                        "Qwen4-35B-A3B; without it LM Studio's http://127.0.0.1:1234)")
     p.add_argument("--llm-model", default=s.llm_model,
-                   help="model id (default mlx-community/Qwen3.8-27B-4bit with LYNCH_SWITCHBOARD; '' = the first model "
+                   help="model id (default mlx-community/Qwen4-35B-A3B-4bit with LYNCH_SWITCHBOARD; '' = the first model "
                         "the server lists)")
     p.add_argument("--cache-llm-url", default=s.cache_llm_base_url, metavar="URL",
                    help="the nightly pre-cache's model: its AI overviews are written there, one at a time, then "
                         "--llm-url is primed again (default: port 8002 of LYNCH_SWITCHBOARD, Qwen3.8-Flash-Next on "
-                        "Strata, ~60 s an overview; '' = the online model)")
+                        "Splash, ~11 s an overview; '' = the online model)")
     p.add_argument("--cache-llm-model", default=s.cache_llm_model,
-                   help="model id at --cache-llm-url (default Qwen3.8-Flash-Next; '' = the first model it lists)")
+                   help="model id at --cache-llm-url (default ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:Q2_0; '' = the "
+                        "first model it lists)")
     p.add_argument("--no-cache-llm", action="store_true", help="the online model writes the pre-cache's overviews too")
     p.add_argument("--llm-ctx", type=int, default=s.llm_ctx, help="context window in tokens (default 65536)")
     p.add_argument("--llm-max-tokens", type=int, default=s.llm_max_tokens)
@@ -954,7 +955,7 @@ def parse_args(argv=None):
                    help="ask LM Studio to load the model with --llm-ctx before the first request")
     p.add_argument("--llm-rpm", type=int, default=s.llm_rpm, metavar="N",
                    help=f"low watermark: AI overviews a minute the local model is given (default {s.llm_rpm}: "
-                        "Qwen3.8-27B on the M6's Splash with --llm-parallel 4; 72 for Qwen3.6-35B-A3B). Above it, "
+                        "Qwen4-35B-A3B on the M6's Splash with --llm-parallel 4; 20 for Qwen3.8-27B). Above it, "
                         "Gemini; above --llm-rpm + --gemini-rpm, the Quick overview with a Retry AI button")
     p.add_argument("--gemini-model", default=s.gemini_model,
                    help="Gemini model for overviews above the low watermark (default gemini-flash-lite-latest; "
@@ -972,7 +973,7 @@ def parse_args(argv=None):
                         "day minus 10 for the daily scans); past it lookups are not enriched")
     p.add_argument("--precache", type=int, default=s.precache, metavar="N",
                    help="right after the cache resets at midnight, analyse the N most looked-up tickers of the "
-                        "last 30 days, one at a time with their AI overviews by --cache-llm-url (default 50: ~55 "
+                        "last 30 days, one at a time with their AI overviews by --cache-llm-url (default 50: ~12 "
                         "min on Flash-Next; 0 = off; needs the stats page, i.e. --lan or --public)")
     p.add_argument("--benchmark", default=s.benchmark, help="index for the 6M edge backtest (default SPY)")
     p.add_argument("--edge", action="store_true", default=s.edge,

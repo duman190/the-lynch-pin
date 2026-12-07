@@ -117,7 +117,9 @@ def test_overviews_by_the_cache_llm_then_the_online_model_is_primed(settings, re
         out = Precacher(jm, rec, count=100).run()
         assert out["analysed"] == 2 and out["ai"] == 2 and out["online_warm"]["ok"]
         assert [jm.lookup(s)["ai"]["backend"] for s in ("NVDA", "AMD")] == ["cache", "cache"]
-        assert len(chats(night[1])) == 2 and all(r["messages"][-1]["content"] for r in chats(night[1]))  # no prime
+        night_chats = chats(night[1])
+        assert len(night_chats) == 3 and night_chats[0]["messages"][-1]["content"] == ""  # primed once for Splash
+        assert all(r["messages"][-1]["content"] for r in night_chats[1:])
         day = chats(lm[1])
         assert len(day) == 1 and day[0]["messages"][-1]["content"] == "" and day[0]["max_tokens"] == 1  # the prime
         q = jm.inference.status()

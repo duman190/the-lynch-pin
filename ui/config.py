@@ -37,8 +37,8 @@ def local_env(name, files=None):
 
 def switchboard():
     """The Mac mini M6's inference switchboard (github.com/duman190/inference-switchboard), e.g. ``http://<its Tailscale
-    IP>``: one model in memory at a time, picked by port. 8000: Qwen3.8-27B on Splash (4 streams), the online model;
-    8002: Qwen3.8-Flash-Next on Strata (one request at a time), the nightly pre-cache's. Set ``LYNCH_SWITCHBOARD`` in
+    IP>``: one model in memory at a time, picked by port. 8001: Qwen4-35B-A3B on Splash (4 streams), the online model;
+    8002: Qwen3.8-Flash-Next on Splash (one request at a time), the nightly pre-cache's. Set ``LYNCH_SWITCHBOARD`` in
     the environment or a git-ignored activate script, never in the repo. Unset: LM Studio on this machine, as before."""
     return local_env("LYNCH_SWITCHBOARD").rstrip("/")
 
@@ -124,16 +124,17 @@ class Settings:
     stats_visitor_days: int = field(default_factory=lambda: _env_int("LYNCH_UI_STATS_VISITOR_DAYS", 365))
 
     # Local LLM (OpenAI-compatible: the switchboard, LM Studio...). Empty model = use the first model the server lists.
-    # With LYNCH_SWITCHBOARD: Qwen3.8-27B on its port 8000; without: LM Studio on this machine, its first loaded model.
+    # With LYNCH_SWITCHBOARD: Qwen4-35B-A3B on its port 8001; without: LM Studio on this machine, its first loaded model.
     llm_base_url: str = field(default_factory=lambda: _llm_default(
-        "LYNCH_LLM_BASE_URL", "{sb}:8000", "http://127.0.0.1:1234"))
+        "LYNCH_LLM_BASE_URL", "{sb}:8001", "http://127.0.0.1:1234"))
     llm_model: str = field(default_factory=lambda: _llm_default(
-        "LYNCH_LLM_MODEL", "mlx-community/Qwen3.8-27B-4bit", ""))
+        "LYNCH_LLM_MODEL", "mlx-community/Qwen4-35B-A3B-4bit", ""))
     # The nightly pre-cache's model (ui/precache.py): its AI overviews are written on this endpoint instead, one at a
     # time; afterwards the online model above is primed again (the switchboard swapped it out). Empty = the online model.
-    # With LYNCH_SWITCHBOARD: Qwen3.8-Flash-Next on its port 8002, ~60 s an overview on the M6, too slow for visitors.
+    # With LYNCH_SWITCHBOARD: Qwen3.8-Flash-Next on its port 8002 (Splash 1.7.7, ~11 s an overview on the M6).
     cache_llm_base_url: str = field(default_factory=lambda: _llm_default("LYNCH_CACHE_LLM_URL", "{sb}:8002", ""))
-    cache_llm_model: str = field(default_factory=lambda: os.environ.get("LYNCH_CACHE_LLM_MODEL", "Qwen3.8-Flash-Next"))
+    cache_llm_model: str = field(default_factory=lambda: os.environ.get(
+        "LYNCH_CACHE_LLM_MODEL", "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:Q2_0"))
     llm_ctx: int = field(default_factory=lambda: _env_int("LYNCH_LLM_CTX", 65536))
     # Output budget incl. reasoning tokens of thinking models (the model stops as soon as it is done)
     llm_max_tokens: int = field(default_factory=lambda: _env_int("LYNCH_LLM_MAX_TOKENS", 8192))
@@ -148,11 +149,11 @@ class Settings:
     llm_parallel: int = field(default_factory=lambda: _env_int("LYNCH_LLM_PARALLEL", 4))
     # Ask LM Studio to (JIT-)load the model with llm_ctx context before the first request.
     llm_autoload: bool = field(default_factory=lambda: _env_bool("LYNCH_LLM_AUTOLOAD"))
-    # Inference queue (ui/inference_queue.py). Low watermark: AI overviews per minute the local model is given. 20 is
-    # Qwen3.8-27B on the M6's Splash with --llm-parallel 4: a 1-minute burst of 20 all finished within 56 s (ui/README.md,
-    # "Benchmark: the M6 Mac mini"); 72 for Qwen3.6-35B-A3B. Above it, overviews go to Gemini up to gemini_rpm (high
-    # watermark = llm_rpm + gemini_rpm); above that, the Quick overview.
-    llm_rpm: int = field(default_factory=lambda: _env_int("LYNCH_LLM_RPM", 20))
+    # Inference queue (ui/inference_queue.py). Low watermark: AI overviews per minute the local model is given. 40 is
+    # Qwen4-35B-A3B on the M6's Splash with --llm-parallel 4: a 1-minute burst of 40 all finished within 55 s (ui/README.md,
+    # "Benchmark: the M6 Mac mini"); 20 for Qwen3.8-27B / Inkling-2-Mini. Above it, overviews go to Gemini up to
+    # gemini_rpm (high watermark = llm_rpm + gemini_rpm); above that, the Quick overview.
+    llm_rpm: int = field(default_factory=lambda: _env_int("LYNCH_LLM_RPM", 40))
     # Gemini offload (ui/gemini.py): on when GEMINI_API_KEY is set. Free tier: 15 requests a minute per model
     # (Google's 429 names the quota); 975 a day leaves room for the daily scans' backup tier.
     gemini: bool = field(default_factory=lambda: _env_bool("LYNCH_GEMINI", True))
