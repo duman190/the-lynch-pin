@@ -188,7 +188,8 @@ def visitor(jm, sym, t_arrival, results, routed):
                status=final.get("status"), error=None if ok else final.get("error"),
                ttft_s=round(first, 3) if ok and first is not None else None, total_s=round(total, 3),
                wait_s=round((job.started or job.created) - job.created, 3), model_ttft_s=m.get("ttft_s"),
-               tok_s=m.get("tok_s"), tokens=m.get("tokens"), model=final.get("model_short") or final.get("model"),
+               tok_s=m.get("tok_s"), tokens=m.get("tokens"), reasoning_tokens=m.get("reasoning_tokens"),
+               thinking_s=m.get("thinking_s"), model=final.get("model_short") or final.get("model"),
                prompt_tokens=u.get("prompt_tokens"),
                cached_tokens=(u.get("prompt_tokens_details") or {}).get("cached_tokens"),
                narrative=final.get("narrative"))
@@ -202,7 +203,7 @@ def run(a):
 
     n = int(round(a.rate * a.minutes))
     s = Settings()
-    s.llm_rpm, s.llm_parallel, s.llm_reasoning, s.llm_ctx = a.llm_rpm, a.llm_parallel, "off", a.llm_ctx
+    s.llm_rpm, s.llm_parallel, s.llm_reasoning, s.llm_ctx = a.llm_rpm, a.llm_parallel, a.llm_reasoning, a.llm_ctx
     s.gemini_rpm, s.gemini_rpd, s.gemini_model = a.gemini_rpm, a.gemini_rpd, a.gemini_model
     servers = []
     if a.fake:
@@ -551,6 +552,9 @@ def main(argv=None):
     ap.add_argument("--llm-rpm", type=int, default=s.llm_rpm, help="low watermark: overviews a minute for the local "
                                                                    f"model (default {s.llm_rpm}, the portal's)")
     ap.add_argument("--llm-parallel", type=int, default=4, help="local overviews written at once (default 4)")
+    ap.add_argument("--llm-reasoning", choices=("off", "on", "none", "low", "medium", "high", "xhigh"),
+                    default=s.llm_reasoning,
+                    help=f"reasoning effort sent to the local model (default {s.llm_reasoning}, the portal's)")
     ap.add_argument("--llm-ctx", type=int, default=32768, help="context window (default 32768, Splash's)")
     ap.add_argument("--no-warmup", action="store_true", help="skip the two warm-up overviews")
     ap.add_argument("--reuse", action="store_true", help="allow tickers already used today (prefix-cache hits)")

@@ -281,10 +281,10 @@ Measured cost:
 | `--no-cache-llm` | | the online model writes the pre-cache's overviews too (at `--llm-reasoning`) |
 | `--llm-ctx` | `LYNCH_LLM_CTX` | `65536` |
 | `--llm-max-tokens` | `LYNCH_LLM_MAX_TOKENS` | `8192` (includes thinking tokens) |
-| `--llm-reasoning` | `LYNCH_LLM_REASONING` | `off` (`off`/`none` sends `reasoning_effort: "none"`; `low`…`xhigh` sends that effort; `on` keeps the server default) |
+| `--llm-reasoning` | `LYNCH_LLM_REASONING` | `low` (`off`/`none` sends `reasoning_effort: "none"`; `low`…`xhigh` sends that effort; `on` keeps the server default) |
 | `--llm-autoload` | `LYNCH_LLM_AUTOLOAD=1` | off (asks LM Studio to load the model with `--llm-ctx`) |
 | `--llm-parallel` | `LYNCH_LLM_PARALLEL` | `4` AI overviews generated at once: the switchboard admits 4 per Splash model (see *Local AI tuning*) |
-| `--llm-rpm` | `LYNCH_LLM_RPM` | `40`: low watermark, AI overviews a minute the local model is given (Qwen4-35B-A3B's). Measured on the M6 with `--llm-parallel 4`: 40 for Qwen4-35B-A3B (~23 sustained), 20 for the 27B and Inkling-2-Mini (~16 sustained); 5 for Flash-Next on Splash with `--llm-parallel 1` (see *Benchmark: the M6 Mac mini*) |
+| `--llm-rpm` | `LYNCH_LLM_RPM` | `12`: low watermark, AI overviews a minute the local model is given (Qwen4-35B-A3B at `reasoning=low`). Measured on the M6 with `--llm-parallel 4`: **12** for Qwen4-35B-A3B `low` (~11 sustained), **40** for Qwen4-35B-A3B `off` (~23 sustained), **20** for the 27B and Inkling-2-Mini (~16 sustained); **5** for Flash-Next on Splash with `--llm-parallel 1` (see *Benchmark: the M6 Mac mini*) |
 | `--gemini-model` | `LYNCH_GEMINI_MODEL` | `gemini-flash-lite-latest`: offload above the low watermark, with `GEMINI_API_KEY` set |
 | `--gemini-rpm` / `--gemini-rpd` | `LYNCH_GEMINI_RPM` / `LYNCH_GEMINI_RPD` | `15` a minute (the free tier's limit per model) / `975` a Pacific day (room for the daily scans' backup tier) |
 | `--no-gemini` | `LYNCH_GEMINI=0` | Gemini offload on when `GEMINI_API_KEY` is set |
@@ -325,7 +325,7 @@ Every new AI overview request (a ticker without one today) is admitted by `ui/in
 
 | Requests in the last minute | Who writes the overview |
 |---|---|
-| up to the **low watermark** (`--llm-rpm`, default 40) | the local model; at most that many waiting or being written at once, so a model slower than its setting never builds more than about a minute of backlog |
+| up to the **low watermark** (`--llm-rpm`, default 12) | the local model; at most that many waiting or being written at once, so a model slower than its setting never builds more than about a minute of backlog |
 | low … **high watermark** (= `--llm-rpm` + `--gemini-rpm`) | **Gemini** (`--gemini-model`, default `gemini-flash-lite-latest`) through its OpenAI-compatible API, streamed like the local model, at most 15 a minute and 975 a Pacific day (`ui/gemini.py`) |
 | above the high watermark | nobody for now: the page shows the rule-based **Quick overview** with **↻ Retry AI**, which counts down `retry_after` (when a slot frees up) |
 
@@ -362,7 +362,9 @@ Gemini's line is from the four 2026-10-07 runs (Flash-Lite at 15 a minute, n=60)
 
 | Model | Low watermark | Local overviews | Started / done by 1:00 | TTFT p50 / p90 / max | Total p50 / p90 / max | Tok/s per stream |
 |---|---|---|---|---|---|---|
-| Qwen4-35B-A3B *(2026-12-06, Splash 1.7.7)* | 24/min | 24/24 | 24 / 21 | 10.1 / 24.9 / 29.9 s | 22.0 / 35.3 / 36.9 s | 51 |
+| Qwen4-35B-A3B `reasoning=low` *(2026-12-06, Splash 1.7.7, default)* | **12/min** | 12/12 | 11 / 9 | 21.2 / 44.3 / 46.9 s | 32.7 / 52.7 / **53.4 s** | 58 |
+| | 14/min | 14/14 | 10 / 9 | 35.7 / 54.0 / 58.7 s | 45.0 / 61.8 / 63.5 s | 57 |
+| Qwen4-35B-A3B `reasoning=off` *(2026-12-06, Splash 1.7.7)* | 24/min | 24/24 | 24 / 21 | 10.1 / 24.9 / 29.9 s | 22.0 / 35.3 / 36.9 s | 51 |
 | | 36/min | 36/36 | 25 / 21 | 22.4 / 42.9 / 47.0 s | 33.1 / 52.1 / 54.4 s | 49 |
 | | **40/min** | 40/40 | 25 / 21 | 23.6 / 44.1 / 48.1 s | 33.1 / 52.3 / **54.4 s** | 49 |
 | | 48/min | 48/48 | 23 / 19 | 31.8 / 59.1 / 64.6 s | 41.2 / 68.1 / 70.8 s | 49 |
@@ -380,10 +382,12 @@ Gemini's line is from the four 2026-10-07 runs (Flash-Lite at 15 a minute, n=60)
 
 *(Archived port 8001 predecessor `Qwen3.6-35B-A3B-4bit` on Splash 1.7.0, 2026-11-19: 72/min 1-min burst watermark at 51.2 s max, ~40–41 ovw/min sustained, ~58 tok/s × 4 streams, ~305-token replies.)*
 
-No local request failed or returned a partial reply in any 2026-12-06 run (163/163 complete across Qwen4-35B-A3B and Flash-Next). Median replies were 458–482 tokens on Qwen4-35B-A3B, 270–295 on Qwen3.8-27B, 343–372 on Inkling-2-Mini, and 260–288 on Flash-Next.
+No local request failed or returned a partial reply in any 2026-12-06 run (189/189 complete across Qwen4-35B-A3B `low`/`off` and Flash-Next). Median replies were 1,035–1,159 total tokens (526–652 reasoning) on Qwen4-35B-A3B `low`, 458–482 on Qwen4-35B-A3B `off`, 270–295 on Qwen3.8-27B, 343–372 on Inkling-2-Mini, and 260–288 on Flash-Next.
 
 **Reading the table:**
-- **Qwen4-35B-A3B (port 8001, Splash 1.7.7): 40/min** — **2× Qwen3.8-27B's 20/min watermark** (slowest **54.4 s**; 48/min crossed the minute at 70.8 s max, p90 68.1 s; 24/min finished in 36.9 s vs 27B's 61.8 s).
+- **Qwen4-35B-A3B `reasoning=low` (port 8001, Splash 1.7.7, online default): 12/min** (slowest **53.4 s**; 14/min crossed the minute at 63.5 s max, p90 61.8 s).
+  - Sustains **~10.9 overviews a minute** (~58 tok/s per stream across 4 streams, ~230 tok/s aggregate, `cached_tokens: 288` on every request). The first thinking token starts streaming into the collapsible thinking box in **~0.4 s**, thinks for ~3–10 s solo (median 8.0 s under load; ~526 reasoning + ~510 answer tokens), and gives sharper Lynch prose and cleaner compliance than `off` (see *Model comparison*). With Gemini's 15/min offload, the high watermark is **27/min**.
+- **Qwen4-35B-A3B `reasoning=off` (port 8001, Splash 1.7.7): 40/min** — **2× Qwen3.8-27B's 20/min watermark** (slowest **54.4 s**; 48/min crossed the minute at 70.8 s max, p90 68.1 s; 24/min finished in 36.9 s vs 27B's 61.8 s).
   - It sustains **~23–24 overviews a minute** (+45% over 27B's ~16/min), with each of 4 streams at **~49–51 tok/s** (~181 tok/s aggregate, 51% DFlash2 draft acceptance, ~1,470 tok/s prefill, **0 `claim_wait`** across 47 state evictions).
   - Its replies are noticeably richer (~460–480 tokens vs ~280 on 27B and ~305 on Qwen3.6-35B-A3B), which is why it writes fewer overviews/min than Qwen3.6-35B-A3B (~23 vs ~40) despite ~50 tok/s per stream — while delivering better prose and domain insight than 27B (see *Model comparison*).
 - **Qwen3.8-27B (port 8000, Splash 1.7.4): 20/min** (up from 12/min on 2026-10-27; slowest **51.9 s**; 24/min crosses the minute at **61.8 s**).
@@ -393,8 +397,8 @@ No local request failed or returned a partial reply in any 2026-12-06 run (163/1
   - Moving from Strata to Splash 1.7.7 with DFlash2 speculative decoding (**56.5% draft acceptance**) and 15.3 GiB of experts in RAM (11,056/24,576 slots → **94.1% decode expert hit rate**) jumped decode speed **3× over Strata 0.1.52 and 7× over Strata 0.1.62**: **34–38 tok/s** (median **36.9**), **2.9–3.3 s TTFT**, **9.3–11.6 s** per overview (~**5.5 overviews/min** sustained, 1 request at a time). At 4/min, max latency dropped from 222 s (Strata 0.1.62) / 112 s (Strata 0.1.52) to **42.0 s**.
   - **Prefix caching now works on Flash-Next:** Splash hits `cached_tokens: 288` on every overview after priming, so `CacheLLMClient` now inherits `_prime()` from `LocalLLMClient`.
 - **These are 1-minute bursts.** Under steady traffic above a model's sustained rate, the queue fills up to the low watermark, since that also caps how many overviews can wait at once.
-  - For Qwen4-35B-A3B at 40/min that is about 1.7 minutes of wait; for 27B / Inkling-2-Mini at 20/min about 1.25 minutes.
-  - To keep every overview under a minute through sustained load, set the watermark at about the sustained rate: ~23–24 for Qwen4-35B-A3B, ~16 for 27B / Inkling-2-Mini, 5 for Flash-Next.
+  - For Qwen4-35B-A3B `low` at 12/min that is about 1.1 minutes of wait; for Qwen4-35B-A3B `off` at 40/min about 1.7 minutes; for 27B / Inkling-2-Mini at 20/min about 1.25 minutes.
+  - To keep every overview under a minute through sustained load, set the watermark at about the sustained rate: ~11 for Qwen4-35B-A3B `low`, ~23–24 for Qwen4-35B-A3B `off`, ~16 for 27B / Inkling-2-Mini, 5 for Flash-Next.
 
 **Quality** (the same 4 tickers on Gemini and the 35B-A3B, NVDA / KO / INTC / PLTR, 2026-10-07): both models had three sections every time, copied the reverse-DCF numbers (4/4) and verdict, copied the analyst-target sentence (the local model once lowercased it mid-sentence), and used no number that wasn't in the data.
 - **Gemini** reads more fluently and cites more of the data.
@@ -416,13 +420,13 @@ The switchboard's README has the raw engine speeds.
 
 One overview = **prefill** (≈ time to first token) + **decode** (reply tokens ÷ tokens/s). One request at a time, primed cache, ~660-800-token prompts (single-stream runs of the benchmark above):
 
-| | Qwen4-35B-A3B (Splash) | 27B dense (Splash) | Inkling-2-Mini (Splash) | Flash-Next Q2_0 (Splash) |
-|---|---|---|---|---|
-| Time to first token | 0.39-0.61 s | 0.9-1.2 s | 0.41-0.55 s | 2.9-3.3 s |
-| Decode, one stream | 98-112 tok/s | 32-42 tok/s | 46-57 tok/s | 34-38 tok/s |
-| Decode, per stream at 4 at once | ~49-51 tok/s | ~22 tok/s | ~26-27 tok/s | — (one at a time) |
-| Time per overview, alone | 4.0-5.8 s | 6.5-10.1 s | 5.7-8.6 s | 9.3-11.6 s |
-| Overviews a minute, sustained | ~23-24 | ~16 | ~16 | ~5.5 |
+| | Qwen4-35B-A3B `low` (Splash) | Qwen4-35B-A3B `off` (Splash) | 27B dense (Splash) | Inkling-2-Mini (Splash) | Flash-Next Q2_0 (Splash) |
+|---|---|---|---|---|---|
+| Time to first token | 0.36-0.50 s *(thinking)* | 0.39-0.61 s | 0.9-1.2 s | 0.41-0.55 s | 2.9-3.3 s |
+| Decode, one stream | 106-133 tok/s | 98-112 tok/s | 32-42 tok/s | 46-57 tok/s | 34-38 tok/s |
+| Decode, per stream at 4 at once | ~57-58 tok/s | ~49-51 tok/s | ~22 tok/s | ~26-27 tok/s | — (one at a time) |
+| Time per overview, alone | 8.5-15.2 s | 4.0-5.8 s | 6.5-10.1 s | 5.7-8.6 s | 9.3-11.6 s |
+| Overviews a minute, sustained | ~11 | ~23-24 | ~16 | ~16 | ~5.5 |
 
 **Prefix cache.** The static instructions come first, as the system message, so they cost nothing after warm-up and only the per-ticker data is prefilled. On Splash every overview reports `cached_tokens: 288` on all three Qwens (including Flash-Next now that it runs on Splash 1.7.7) and `320` on Inkling-2-Mini (see *Serving* below for why the portal primes it).
 
@@ -462,8 +466,9 @@ Speeds are in the table above.
 - **Qwen4-35B-A3B-4bit (port 8001, 2026-12-06, 8-ticker side-by-side on NVDA / MSFT / KO / INTC / PLTR / ADBE / XOM / UNH + 36-ticker batch audit vs 27B & Flash-Next):**
   - **Better prose and deeper domain knowledge than 27B and Flash-Next Q2_0:** with reasoning off, it writes in a sharper Peter Lynch voice with concrete competitive context (CUDA & hyperscaler custom silicon for NVDA, Midjourney/open-source AI pressure on ADBE, TSMC vs Intel Foundry on INTC, Optum vertical integration on UNH, commodity supercycle normalization on XOM) instead of 27B's shorter summaries or Flash-Next Q2_0's terse 215–300-token stubs.
   - **Strong compliance at scale:** 8/8 complete with explicit emoji labels and verbatim analyst target in the side-by-side (27B dropped labels on 2/8); 36/36 complete in the batch audit with `0/36` EPS-trend prompt parroting, `0/36` missing/duplicate targets, `0/36` markdown, `1/36` raw `RED` echo, `1/36` meta leak. Minor `reasoning=off` side-by-side slips: KO once called the 3.8% bear ROI "base", and INTC ordered `📊 → 🧪 → 🤖` (still parsed cleanly into all three sections).
-  - **At `reasoning_effort: "xhigh"` (4-ticker test on NVDA / KO / INTC / ADBE vs Flash-Next Q2_0 `xhigh`):** Qwen4-35B-A3B eliminated every `reasoning=off` slip (0 errors, fixed KO's bear ROI and INTC's section order + `RED` leak) and delivered noticeably sharper Peter Lynch prose in 18–31 s solo (1.6K–3.3K reasoning tokens) — and ~12 s/ticker wall time when batched 4 at a time. By contrast, Flash-Next Q2_0 at `xhigh` took 88–157 s/ticker (2.3K–4.0K reasoning tokens, ~110 min for 50) and regressed into robotic prompt-echoing (`COGS +19% RED, G&A +20% RED` leaked on ADBE, verbatim Yahoo blurb copied on INTC) because 2-bit chain-of-thought degrades fluency.
-  - **2× the burst capacity of 27B** (`40/min` vs `20/min`, ~23–24 vs ~16 sustained, 5.5 s vs 8.2 s solo, 0 `claim_wait`) — promoted to portal default for both online (`reasoning=off`) and overnight pre-cache (`reasoning=xhigh`, 4 streams).
+  - **At `reasoning_effort: "low"` (online default, `--llm-rpm 12`):** captures ~90% of `xhigh`'s Lynch voice and fixes the `off` slips (accurate `KO` bear ROI, proper `INTC` section order, `0/12` parroting/markdown/leaks; occasional `RED` echo `2/12` or `Verdict:` label `3/12`) in 8.5–15.2 s solo (~3–10 s thinking), hitting `12/min` at 53.4 s max (~10.9/min sustained, `27/min` high watermark with Gemini).
+  - **At `reasoning_effort: "xhigh"` (overnight default, 4-ticker test on NVDA / KO / INTC / ADBE vs Flash-Next Q2_0 `xhigh`):** Qwen4-35B-A3B eliminated every slip (0 errors, fixed KO's bear ROI and INTC's section order + `RED` leak) and delivered the sharpest Peter Lynch prose in 18–31 s solo (1.6K–3.3K reasoning tokens) — and ~12 s/ticker wall time when batched 4 at a time. By contrast, Flash-Next Q2_0 at `xhigh` took 88–157 s/ticker (2.3K–4.0K reasoning tokens, ~110 min for 50) and regressed into robotic prompt-echoing (`COGS +19% RED, G&A +20% RED` leaked on ADBE, verbatim Yahoo blurb copied on INTC) because 2-bit chain-of-thought degrades fluency.
+  - **Flexible capacity vs quality:** `12/min` at `reasoning=low` (default), or `40/min` at `reasoning=off` (2× 27B's `20/min`, 0 `claim_wait`).
 
 - **Inkling-2-Mini `UD-Q4_K_M` (port 8003, 2026-12-01, 8-ticker side-by-side on NVDA / MSFT / KO / INTC / PLTR / ADBE / XOM / UNH + 44-ticker batch audit vs 27B):**
   - **With thinking off (`inkling2-no-think.jinja`):** 8/8 explicit emoji labels (27B dropped labels on 3/8, handled by the parser), ~2 s faster solo latency (6.9 s vs 9.1 s), and zero `claim_wait` on 32 GB (322K KV). **Not switched to default** because prose and instruction-following are weaker than 27B without thinking — it parroted the system prompt's generic EPS-trend sentence on 6/8 side-by-side tickers (even when no EPS trend was in the prompt), hallucinated a credit-quality red flag on AAA-rated `XOM`, duplicated the analyst-target sentence (`NVDA`, `PEP`), leaked raw `RED` tags (`ADBE`), and wrote ~25% longer, more stat-stuffed replies (~350–370 vs ~280 tokens) that cancelled out its tok/s advantage (same 20/min watermark).
@@ -475,7 +480,7 @@ Speeds are in the table above.
 - It paraphrases the verdict ("seems optimistic" rather than "a stretch"), sometimes writes a sentence that doesn't make sense ("assumes a significant margin of safety"), and tends to skip what the math demands operationally.
 - It once skipped the "🤖:" label but labelled the other two sections. The parser now treats unlabelled text before the first label as the overview, instead of dropping it ("partial reply").
 
-**Pick:** **Qwen4-35B-A3B** with `--llm-parallel 4` is the best model both online and overnight: better prose than 27B and Flash-Next Q2_0, 2× 27B's burst capacity (`40/min` 1-min burst, ~23–24/min sustained, ~0.5 s solo TTFT at `reasoning=off`), and the cleanest, highest-depth overviews at `reasoning=xhigh` (~10 min for 50 tickers at 4 streams, zero switchboard swaps). **Qwen3.8-27B** (`20/min` burst, ~16/min sustained) remains a solid concise fallback, and **Flash-Next** on Splash (port 8002, ~5.5/min) stays available via `--cache-llm-url`. The defaults: **Qwen4-35B-A3B online** (port 8001, `reasoning=off`, `--llm-rpm 40`, `--llm-parallel 4`) and **Qwen4-35B-A3B overnight** (port 8001, `--cache-llm-reasoning xhigh`, `--precache-parallel 4`).
+**Pick:** **Qwen4-35B-A3B** with `--llm-parallel 4` is the best model both online and overnight: at `reasoning=low` (default) it gives sharper Lynch prose and cleaner compliance than `off` / 27B / Flash-Next Q2_0 while still clearing `12/min` (`27/min` with Gemini; switch to `--llm-reasoning off --llm-rpm 40` when you want maximum burst throughput and 0.5 s answer TTFT), and at `reasoning=xhigh` overnight it writes the top-50 pre-cache in ~10 minutes at 4 streams with zero switchboard swaps. **Qwen3.8-27B** (`20/min` burst, ~16/min sustained) remains a solid concise fallback, and **Flash-Next** on Splash (port 8002, ~5.5/min) stays available via `--cache-llm-url`. The defaults: **Qwen4-35B-A3B online** (port 8001, `--llm-reasoning low`, `--llm-rpm 12`, `--llm-parallel 4`) and **Qwen4-35B-A3B overnight** (port 8001, `--cache-llm-reasoning xhigh`, `--precache-parallel 4`).
 
 **Small-model labelling.** About 1 reply in 30 from Qwen3.6-35B-A3B had all three paragraphs in order but no labels at all. The parser now assigns exactly three unlabelled paragraphs to overview, reverse DCF and stomach test, in that order.
 
@@ -485,9 +490,10 @@ Splash batches concurrent requests itself, up to `maximum_batch_width` streams (
 
 ```bash
 echo 'export LYNCH_SWITCHBOARD=http://<mini-tailscale-ip>' >> venv-portal/bin/activate
-python -m ui.server --lan        # Qwen4-35B-A3B online (port 8001, --llm-rpm 40, reasoning off) & overnight (port 8001, xhigh, 4 at a time)
-python -m ui.server --lan --llm-url http://<mini-tailscale-ip>:8000 --llm-model mlx-community/Qwen3.8-27B-4bit --llm-rpm 20       # the 27B online
-python -m ui.server --lan --llm-url http://<mini-tailscale-ip>:8003 --llm-model unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M --llm-rpm 20 # Inkling-2-Mini online
+python -m ui.server --lan        # Qwen4-35B-A3B online (port 8001, --llm-reasoning low, --llm-rpm 12) & overnight (port 8001, xhigh, 4 at a time)
+python -m ui.server --lan --llm-reasoning off --llm-rpm 40                                                                            # Qwen4-35B-A3B max throughput
+python -m ui.server --lan --llm-url http://<mini-tailscale-ip>:8000 --llm-model mlx-community/Qwen3.8-27B-4bit --llm-reasoning off --llm-rpm 20       # the 27B online
+python -m ui.server --lan --llm-url http://<mini-tailscale-ip>:8003 --llm-model unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M --llm-reasoning off --llm-rpm 20 # Inkling-2-Mini online
 python -m ui.server --lan --cache-llm-url http://<mini-tailscale-ip>:8002 --cache-llm-model ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:Q2_0 --cache-llm-reasoning off --precache-parallel 1 # Flash-Next overnight
 ```
 
@@ -506,9 +512,9 @@ Notes on running it:
 The nightly pre-cache (`--precache`, right after midnight) writes its AI overviews through `--cache-llm-url` using `mlx-community/Qwen4-35B-A3B-4bit` on Splash 1.7.7 (switchboard port 8001 — the **same model** as online, with **zero model swaps**) at `--cache-llm-reasoning xhigh` and `--precache-parallel 4`.
 - **4 at a time on Splash.** Up to 4 tickers are analysed and written concurrently (`ui.llm.CacheLLMClient`, `cache_workers = 4`, matching Splash's `maximum_batch_width = 4`): ~12 s/ticker wall time, **~10 min for 50** (~20 min for 100, measured below). Four concurrent `xhigh` streams use ~16–20K KV tokens out of Qwen4-35B-A3B's 164K RAM-resident KV pool (~12%).
 - **Primed once across parallel streams.** `LocalLLMClient._prime()` serializes cold priming with `_prime_lock`, so the first stream primes the system prompt once (~0.5 s) and all 4 parallel streams hit Splash's prefix cache (`cached_tokens: 288–320`) on the very first batch.
-- **Instant online re-prime (zero swap).** Once the run finishes, `LocalLLMClient.warm_up` re-primes the online `reasoning=off` system prompt in **~0.1 s** (no swap needed since port 8001 stayed loaded; if you point `--cache-llm-url` at a different port like `8002`, `warm_up` handles the ~12 s swap back automatically). The log says `🌅 Online model ready`, and `/api/health` has the result under `precache.online_warm` (and the overnight client's model + reasoning under `ai.cache_llm`).
-- **Visitors at night** still get fast `reasoning=off` overviews on port 8001 (or Gemini above the watermark) with **zero swap or `min_residency_s` stall** — they simply take the next slot in Splash's 4-stream batch.
-- `--no-cache-llm` (or `--cache-llm-url ''`) has the online client write the pre-cache's overviews at `--llm-reasoning` (`off`) instead, with no re-prime afterwards.
+- **Instant online re-prime (zero swap).** Once the run finishes, `LocalLLMClient.warm_up` re-primes the online `reasoning=low` system prompt in **~0.1 s** (no swap needed since port 8001 stayed loaded; if you point `--cache-llm-url` at a different port like `8002`, `warm_up` handles the ~12 s swap back automatically). The log says `🌅 Online model ready`, and `/api/health` has the result under `precache.online_warm` (and the overnight client's model + reasoning under `ai.cache_llm`).
+- **Visitors at night** still get `reasoning=low` overviews on port 8001 (or Gemini above the watermark) with **zero swap or `min_residency_s` stall** — they simply take the next slot in Splash's 4-stream batch.
+- `--no-cache-llm` (or `--cache-llm-url ''`) has the online client write the pre-cache's overviews at `--llm-reasoning` (`low`) instead, with no re-prime afterwards.
 
 Measured on the M6 (2026-12-06, through the switchboard over Tailscale, FMP off): a 4-way `xhigh` pre-cache of MSFT, NVDA, KO and CAT on port 8001 (`Qwen4-35B-A3B`).
 

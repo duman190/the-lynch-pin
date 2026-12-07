@@ -161,7 +161,7 @@ def test_overviews_by_the_cache_llm_then_the_online_model_is_primed(settings, re
         assert all(r["messages"][-1]["content"] for r in night_chats[1:])
         day = chats(lm[1])
         assert len(day) == 1 and day[0]["messages"][-1]["content"] == "" and day[0]["max_tokens"] == 1  # the prime
-        assert day[0]["reasoning_effort"] == "none"
+        assert day[0]["reasoning_effort"] == "low"
         q = jm.inference.status()
         assert q["since_start"] == {"cache": 2} and q["local_last_min"] == 0
         assert jm.warm("MU", ai=False) == ("done", None)

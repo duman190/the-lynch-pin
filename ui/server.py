@@ -953,9 +953,9 @@ def parse_args(argv=None):
     p.add_argument("--llm-max-tokens", type=int, default=s.llm_max_tokens)
     p.add_argument("--llm-reasoning", choices=("off", "on", "none", "low", "medium", "high", "xhigh"),
                    default=s.llm_reasoning if s.llm_reasoning in ("off", "on", "none", "low", "medium", "high",
-                                                                  "xhigh") else "off",
+                                                                  "xhigh") else "low",
                    help="thinking for reasoning models: off/none sends reasoning_effort=none, low..xhigh sends that "
-                        "effort, on uses server default (default off)")
+                        "effort, on uses server default (default low)")
     p.add_argument("--llm-parallel", type=int, default=s.llm_parallel,
                    help=f"AI overviews generated at once (default {s.llm_parallel}: the switchboard admits 4 per Splash "
                         "model; see ui/README.md, Local AI tuning)")
@@ -963,8 +963,9 @@ def parse_args(argv=None):
                    help="ask LM Studio to load the model with --llm-ctx before the first request")
     p.add_argument("--llm-rpm", type=int, default=s.llm_rpm, metavar="N",
                    help=f"low watermark: AI overviews a minute the local model is given (default {s.llm_rpm}: "
-                        "Qwen4-35B-A3B on the M6's Splash with --llm-parallel 4; 20 for Qwen3.8-27B). Above it, "
-                        "Gemini; above --llm-rpm + --gemini-rpm, the Quick overview with a Retry AI button")
+                        "Qwen4-35B-A3B on the M6's Splash with --llm-reasoning low and --llm-parallel 4; 40 with "
+                        "reasoning off, 20 for Qwen3.8-27B). Above it, Gemini; above --llm-rpm + --gemini-rpm, "
+                        "the Quick overview with a Retry AI button")
     p.add_argument("--gemini-model", default=s.gemini_model,
                    help="Gemini model for overviews above the low watermark (default gemini-flash-lite-latest; "
                         "needs GEMINI_API_KEY)")

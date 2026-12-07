@@ -357,7 +357,7 @@ This prevents hypergrowth companies (LYFT, CELH) from producing fantasy ROIs by 
 - prefill vs decode speed for Qwen4-35B-A3B, dense 27B, Inkling-2-Mini and Flash-Next on Splash
 - the prefix-cache behaviour and priming
 - the prompt rules
-- the model comparison and low-watermark sizing (`--llm-parallel 4`, `--llm-rpm 40` default for Qwen4-35B-A3B / `20` for 27B)
+- the model comparison and low-watermark sizing (`--llm-parallel 4`, `--llm-reasoning low`, `--llm-rpm 12` default for Qwen4-35B-A3B; `40` with `reasoning=off` / `20` for 27B)
 
 `python ui/tests/llm_bench.py --llm-url http://HOST:1234 --llm-model MODEL --conc 1,2,4` re-runs the benchmark.
 
