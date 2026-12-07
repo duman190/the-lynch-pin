@@ -452,17 +452,13 @@
       model && verbose() ? el("span", { class: "chip", title: `Local model ${model}`, text: short }) : null);
   }
 
-  /** Live AI card: metrics bar, status line, collapsible reasoning and three typing sections. */
+  /** Live AI card: metrics bar, status line ("Thinking…" while the model reasons) and three typing sections. */
   function aiLiveView() {
     const card = $("#card-ai");
     const dd = {};
     const metrics = el("dl", { class: "ai-metrics", "aria-label": "Generation metrics" },
       AI_METRICS.map(([k, lab]) => el("div", { class: `aim aim-${k}` }, el("dt", { text: lab }), (dd[k] = el("dd", { text: "—" })))));
     const status = el("p", { class: "ai-status", role: "status", "aria-live": "polite" }, "Starting the AI model…");
-    const rText = document.createTextNode("");
-    const rPre = el("pre", { class: "ai-reasoning" }, rText);
-    const rSum = el("summary", { text: "🧠 Model reasoning" });
-    const rBox = el("details", { class: "ai-think", hidden: true }, rSum, rPre);
     const secs = {};
     const secEls = AI_SECTIONS.map(([key, title, cls]) => {
       const p = el("p", { class: "ai-text" });
@@ -472,7 +468,7 @@
     });
     let head = aiHead(null);
     const foot = el("p", { class: "muted small", text: "AI-generated from the quant data above. Not financial advice." });
-    put(card, head, metrics, status, rBox, secEls, foot);
+    put(card, head, metrics, status, secEls, foot);
     card.setAttribute("aria-busy", "true");
     const cur = {};
     let lastStatus = "";
@@ -481,10 +477,7 @@
     return {
       setHead(ai) { const h = aiHead(ai); head.replaceWith(h); head = h; },
       metrics(m, reset = false) {
-        if (reset) {
-          for (const k of Object.keys(cur)) delete cur[k];
-          setText(rSum, "🧠 Model reasoning");
-        }
+        if (reset) for (const k of Object.keys(cur)) delete cur[k];
         Object.assign(cur, m || {});
         setText(dd.ttft, isNum(cur.ttft_s) ? `${cur.ttft_s.toFixed(1)}s` : "—");
         setText(dd.speed, isNum(cur.tok_s) ? `${cur.tok_s.toFixed(1)} tok/s` : "—");
@@ -494,7 +487,6 @@
           ? `${nf.format(cur.reasoning_tokens)} tok${isNum(cur.thinking_s) ? ` · ${cur.thinking_s.toFixed(1)}s` : ""}`
           : (off ? "off" : "—"));
         setText(dd.elapsed, isNum(cur.elapsed_s) ? `${cur.elapsed_s.toFixed(1)}s` : "—");
-        if (cur.reasoning_tokens && verbose()) setText(rSum, `🧠 Model reasoning · ${nf.format(cur.reasoning_tokens)} tokens`);
       },
       tick(elapsed) { if (!isNum(cur.ttft_s) && isNum(elapsed)) this.metrics({ elapsed_s: elapsed }); },  // before 1st token
       status(msg) { if (msg && msg !== lastStatus) { lastStatus = msg; status.textContent = msg; } },
@@ -509,15 +501,7 @@
         this.status(msgs[ph]);
       },
       clear() {
-        rText.data = "";
-        rBox.hidden = true;
         for (const { sec, p } of Object.values(secs)) { p.textContent = ""; p.classList.remove("typing"); sec.hidden = true; }
-      },
-      reasoning(txt, replace = false) {
-        if (replace) rText.data = txt || "";
-        else if (txt) rText.appendData(txt);
-        rBox.hidden = !rText.data;
-        if (rBox.open && rPre.scrollHeight - rPre.scrollTop - rPre.clientHeight < 40) rPre.scrollTop = rPre.scrollHeight;
       },
       sections(sec, typing) {
         let last = null;
@@ -648,14 +632,12 @@
     });
     on("snapshot", (d) => {  // first event of every (re)connection: replace everything
       V.clear();
-      V.reasoning(d.reasoning, true);
       if (d.sections) V.sections(d.sections, true);
       V.metrics(d.metrics);
       V.phase(d.phase, d.queue_position, d.note);
     });
     on("reset", (d) => { V.clear(); V.metrics(null, true); V.phase("reset", null, d.note); });
     on("delta", (d) => {
-      V.reasoning(d.reasoning);
       if ("sections" in d) V.sections(d.sections, true);  // null = answer moved back to reasoning
       V.metrics(d.metrics);
       V.phase(d.phase, null, d.note);

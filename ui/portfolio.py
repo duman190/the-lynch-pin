@@ -480,16 +480,17 @@ class PortfolioAnalyzer:
 
         def on_delta(reasoning, content, metrics):
             ai["metrics"] = timed(metrics)
-            if reasoning and not parts:
-                ai["phase"] = "thinking"
             if content:
-                ai["phase"] = "writing"
                 parts.append(content)
                 ai["text"] = "".join(parts)
+            if ai["text"].strip():  # (blank tokens around the reasoning are not the verdict yet)
+                ai["phase"] = "writing"
+            elif reasoning:
+                ai["phase"] = "thinking"
 
-        def on_rewind():
+        def on_rewind(_moved):  # the text so far was reasoning (prefilled <think>)
             parts.clear()
-            ai["text"] = ""
+            ai.update(text="", phase="thinking")
 
         try:
             text, meta = client.generate(kept["prompt"], on_delta=on_delta, on_rewind=on_rewind)

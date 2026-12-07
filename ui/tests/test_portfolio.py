@@ -236,6 +236,32 @@ def test_ai_metrics_while_running(settings, jm):
     assert wait_ai(pf, r["key"])["status"] == "done"
 
 
+def test_ai_thinks_until_the_verdict_starts(settings, jm):
+    """Blank tokens and a prefilled <think> (its text arrives as content, then is taken back) are still thinking, and
+    the reasoning never reaches the page."""
+    phases, views = [], []
+
+    class Thinker(FakeLLM):
+        def generate(self, prompt, max_tokens=None, on_delta=None, cancelled=None, on_rewind=None):
+            def look():
+                views.append(pf.request_ai(r["key"]))
+                phases.append(views[-1]["phase"])
+            for reasoning, content in (("secret plan", "\n"), ("more of it", ""), (None, "leaked")):
+                on_delta(reasoning, content, {})
+                look()
+            on_rewind("leaked")
+            look()
+            out = super().generate(prompt, max_tokens, on_delta, cancelled, on_rewind)
+            look()
+            return out
+    pf = PortfolioAnalyzer(settings, jm, llm=Thinker(), benchmarks=lambda: BENCH, plot=fake_plot([]))
+    r = run(pf, parse_positions("MSFT:100", "pct"))
+    ai = wait_ai(pf, r["key"])
+    assert ai["status"] == "done" and ai["verdict"] == "Fairly priced."
+    assert phases == ["thinking", "thinking", "writing", "thinking", "writing"]
+    assert views[3]["text"] == "" and "secret plan" not in json.dumps(views + [ai])
+
+
 class Budget:
     """ui.gemini.GeminiBudget's face to the inference queue: ``rpm`` requests, then none."""
     def __init__(self, rpm):

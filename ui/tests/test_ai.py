@@ -204,7 +204,7 @@ def test_prefilled_think_is_moved_out_of_the_answer(settings, lm):
     assert m["reasoning_tokens"] >= len(fake_lmstudio.REASONING.split()) and m["content_tokens"] > 0
 
 
-def test_prefilled_think_streams_into_the_reasoning_box(settings, lm):
+def test_prefilled_think_stays_out_of_the_streamed_answer(settings, lm):
     lm[1].update(prefill_think=True, delay=0.01)
     jm, _, _ = make(settings)
     wait(lambda: jm.request("MSFT"), lambda s: s["status"] == "done")
@@ -805,8 +805,8 @@ def test_sse_streams_typing_with_live_metrics(settings, lm):
         kinds = [e for e, _ in events]
         assert kinds[0] == "snapshot" and kinds[-1] == "done" and kinds.count("delta") >= 5
         deltas = [d for e, d in events if e == "delta"]
-        reasoning = events[0][1]["reasoning"] + "".join(d["reasoning"] for d in deltas)
-        assert reasoning == fake_lmstudio.REASONING
+        assert not any("reasoning" in d for e, d in events if e in ("snapshot", "delta"))  # its text stays on the server
+        assert fake_lmstudio.REASONING[:30] not in json.dumps(events, ensure_ascii=False)
         overviews = [d["sections"]["overview"] for d in deltas if d.get("sections")]
         assert len(set(overviews)) >= 3 and all(b.startswith(a) for a, b in zip(overviews, overviews[1:]))  # typing
         assert any(d["phase"] == "thinking" for d in deltas) and deltas[-1]["phase"] == "writing"

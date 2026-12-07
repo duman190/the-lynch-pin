@@ -121,10 +121,9 @@ class AIStream:
     """Live state of one AI generation: written by the AI worker (it is the ``sink`` handed to
     ``ui.llm.ticker_narrative``), read by SSE handlers and JSON pollers.
 
-    Reasoning is append-only (readers track an index); the answer is re-parsed into its three
-    sections on read, so a label that arrives mid-stream moves text between sections cleanly.
+    The reasoning's text is dropped (the page only says the model is thinking); the answer is re-parsed into its
+    three sections on read, so a label that arrives mid-stream moves text between sections cleanly.
     """
-    REASONING_TAIL = 20000  # chars of reasoning replayed to a (re)connecting client
 
     def __init__(self):
         self.cv = threading.Condition()
@@ -132,7 +131,7 @@ class AIStream:
         self.attempt = 0
         self.note = None
         self.phase = "queued"  # queued | connecting | thinking | writing | done | error | unavailable
-        self.reasoning = []
+        self.thinking = False  # reasoning has arrived
         self.content = ""
         self.metrics = {}
         self.final = None
@@ -147,16 +146,15 @@ class AIStream:
     def begin(self, attempt, note=None):
         with self.cv:
             self.attempt, self.note = attempt, note
-            self.reasoning, self.content, self.metrics = [], "", {}
+            self.thinking, self.content, self.metrics = False, "", {}
             self.phase = "connecting"
             self.started_at = time.monotonic()
             self._bump()
 
     def rewind(self, moved):
-        """The answer typed so far was reasoning (prefilled <think>): move it to the reasoning box."""
+        """The answer typed so far (``moved``) was reasoning (prefilled <think>): drop it."""
         with self.cv:
-            if moved:
-                self.reasoning.append(moved)
+            self.thinking = True
             self.content = ""
             self.phase = "thinking"
             self._bump()
@@ -164,10 +162,10 @@ class AIStream:
     def delta(self, reasoning, content, metrics):
         with self.cv:
             if reasoning:
-                self.reasoning.append(reasoning)
+                self.thinking = True
             if content:
                 self.content += content
-            self.phase = "writing" if self.content.strip() else ("thinking" if self.reasoning else "connecting")
+            self.phase = "writing" if self.content.strip() else ("thinking" if self.thinking else "connecting")
             self.metrics = metrics
             self._bump()
 
@@ -650,7 +648,7 @@ class JobManager:
         A running job's subscriber counts until its iterator ends or is closed: the caller closes it.
 
         Yields ``(event, data)``: ``snapshot`` first (full state, so reconnects are seamless), then
-        ``delta`` (new reasoning text, re-parsed sections when the answer changed, metrics),
+        ``delta`` (phase, re-parsed sections when the answer changed, metrics),
         ``reset`` (a retry started), ``state`` (queue position / phase ticks), ``ping`` (keep-alive)
         and finally one of ``done`` / ``error`` / ``unavailable`` carrying the JSON snapshot.
         """
@@ -682,10 +680,9 @@ class JobManager:
         clock = time.monotonic
         deadline = clock() + self.ai_deadline + 60  # never hold an HTTP thread forever
         with st.cv:
-            seen, attempt, r_idx = st.version, st.attempt, len(st.reasoning)
-            reasoning = "".join(st.reasoning)[-AIStream.REASONING_TAIL:]
+            seen, attempt = st.version, st.attempt
             content_seen = st.content
-            snap = {"phase": st.phase, "attempt": st.attempt, "note": st.note, "reasoning": reasoning,
+            snap = {"phase": st.phase, "attempt": st.attempt, "note": st.note,
                     "sections": st.sections(), "metrics": dict(st.metrics)}
             final = st.final
         with self._cv:
@@ -708,11 +705,9 @@ class JobManager:
                 if st.attempt != attempt:
                     if attempt >= 1:  # a real retry: the client must drop attempt 1's text
                         events.append(("reset", {"attempt": st.attempt, "note": st.note}))
-                    attempt, r_idx, content_seen = st.attempt, 0, ""  # (0 → 1 is just the first start)
+                    attempt, content_seen = st.attempt, ""  # (0 → 1 is just the first start)
                 if changed and final is None:
-                    delta = {"phase": st.phase, "note": st.note, "metrics": dict(st.metrics),
-                             "reasoning": "".join(st.reasoning[r_idx:])}
-                    r_idx = len(st.reasoning)
+                    delta = {"phase": st.phase, "note": st.note, "metrics": dict(st.metrics)}
                     if st.content != content_seen:
                         content_seen = st.content
                         delta["sections"] = st.sections()
