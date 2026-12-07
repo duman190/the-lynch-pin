@@ -2,7 +2,8 @@
 Lynch Pin style (graphics/market_valuation.py), with a Peter Lynch quote under them (static/index.html).
 
 * Rear view mirror: the Shiller PE (CAPE), monthly since 1881. Robert Shiller's data as multpl.com publishes it,
-  extended to the current month. One request a day.
+  extended to the current month. One request a day. While multpl.com is down (as in December 2026), the
+  backup is Shiller's own workbook as a CSV (github.com/datasets/s-and-p-500, rebuilt monthly).
 * Forward looking: the S&P 500 forward PEG. Its history, monthly from 1995 to January 2026, is Yardeni Research's
   (forward P/E over I/B/E/S's long-term growth consensus, which is not public), traced from a Yahoo Finance chart and
   hard-coded in ui/sp500_peg_history.py. After it comes the Lynch Pin's own point each week: every constituent's PEG
@@ -22,6 +23,7 @@ weekday, and sweeps the S&P 500 on Sunday mornings (8 AM Pacific: markets shut, 
 close; on startup it runs whatever was missed (a late sweep is dated the last weekday's close). Page views only read what is on disk. A failed run keeps the last good chart and is
 retried later (an hour for the Shiller PE, three for the sweep).
 """
+import csv
 import datetime
 import html
 import json
@@ -36,6 +38,8 @@ from ui.config import REPO_ROOT
 from ui.socials import parse_hhmm
 
 SHILLER_URL = "https://www.multpl.com/shiller-pe/table/by-month"
+SHILLER_CSV_URL = "https://raw.githubusercontent.com/datasets/s-and-p-500/main/data/data.csv"  # multpl.com's backup
+SHILLER_MAX_AGE = 75             # days: a newest Shiller PE older than that means the sources have dried up
 RUN_AT = "18:00"                 # weekdays, after the US close and after the 1 PM scan...
 RUN_TZ = "America/Los_Angeles"   # ...Pacific time, whatever the server's clock says
 PEG_DAY, PEG_AT = 6, "08:00"     # the S&P 500 sweep: weekly, Sunday 8 AM Pacific (it reads Friday's close)
@@ -117,18 +121,51 @@ def parse_multpl(page):
         value = float(v.group(1))
         if 1 < value < 100:
             points.setdefault(day.isoformat(), value)
+    return _monthly(points, "multpl.com's monthly table")
+
+
+def parse_shiller_csv(text):
+    """[(ISO date, value)] oldest first from the backup CSV: its Date and PE10 columns. PE10 is blank before 1881 and
+    in months Shiller hasn't filled in yet; raises ValueError when the text isn't that CSV."""
+    points = {}
+    for row in csv.DictReader(text.splitlines()):
+        try:
+            day, value = datetime.date.fromisoformat(row["Date"]), float(row["PE10"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if 1 < value < 100:
+            points[day.isoformat()] = value
+    return _monthly(points, "Shiller's monthly CSV")
+
+
+def _monthly(points, what):
     if len(points) < 600:  # 50 years: anything less is not the monthly table
-        raise ValueError(f"expected multpl.com's monthly table, found {len(points)} rows")
+        raise ValueError(f"expected {what}, found {len(points)} rows")
     return sorted(points.items())
 
 
-def fetch_shiller(url=SHILLER_URL):
+# URL → (who publishes Shiller's data there, its parser), in the order they are tried
+SHILLER_SOURCES = {SHILLER_URL: ("multpl.com", parse_multpl), SHILLER_CSV_URL: ("datahub.io", parse_shiller_csv)}
+
+
+def _get(url):
     from engine.http_session import browser_session
     with browser_session(timeout=30) as s:
         r = s.get(url)
     if r.status_code != 200:
-        raise RuntimeError(f"{url}: HTTP {r.status_code}")
-    return parse_multpl(r.text)
+        raise RuntimeError(f"HTTP {r.status_code}")
+    return r.text
+
+
+def fetch_shiller(get=_get):
+    """(source URL, series) from the first of SHILLER_SOURCES that answers; raises when none does."""
+    errors = []
+    for url, (name, parse) in SHILLER_SOURCES.items():
+        try:
+            return url, parse(get(url))
+        except Exception as e:  # down, or no longer the table: the next source
+            errors.append(f"{name}: {type(e).__name__}: {str(e)[:70]}")
+    raise RuntimeError("; ".join(errors))
 
 
 # ── the S&P 500 forward PEG (Yahoo's PEGs, cap-weighted) ─────────────────────
@@ -239,8 +276,16 @@ class MarketValuation:
 
     # ── jobs ─────────────────────────────────────────────────────────────────
     def refresh_shiller(self, day=None):
-        doc = {"day": day or valuation_day(self.run_at, tz=self.tz), "fetched": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-               "source": SHILLER_URL, "series": [[d, v] for d, v in self._fetch_shiller()]}
+        day = day or valuation_day(self.run_at, tz=self.tz)
+        source, series = self._fetch_shiller()
+        stored = self.shiller.get("series") or []
+        if stored and stored[-1][0] > series[-1][0]:  # the backup is monthly: never step back from a newer estimate
+            source, series = self.shiller.get("source", SHILLER_URL), stored
+        newest = series[-1][0]
+        if (datetime.date.fromisoformat(day) - datetime.date.fromisoformat(newest)).days > SHILLER_MAX_AGE:
+            raise RuntimeError(f"the newest Shiller PE is from {newest}")
+        doc = {"day": day, "fetched": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "source": source,
+               "series": [[d, v] for d, v in series]}
         self._save("shiller.json", doc)
         with self._lock:
             self.shiller = doc
@@ -325,7 +370,8 @@ class MarketValuation:
         os.close(fd)
         try:
             if job == "shiller":
-                charts.plot_shiller_pe(self.shiller["series"], tmp)
+                name, _ = SHILLER_SOURCES.get(self.shiller.get("source"), SHILLER_SOURCES[SHILLER_URL])
+                charts.plot_shiller_pe(self.shiller["series"], tmp, source=f"Robert Shiller · {name}")
             else:
                 charts.plot_forward_peg(self.peg.get("history") or [], tmp, reference=self.reference)
             os.replace(tmp, os.path.join(self.dir, CHARTS[job] + ".png"))

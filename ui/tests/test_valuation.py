@@ -13,7 +13,7 @@ from ui.config import Settings
 from ui.server import PortalApp
 from ui.tests.test_server import get, serve
 from ui.sp500_peg_history import YARDENI_PEG, monthly
-from ui.valuation import MarketValuation, index_peg, load_tickers, parse_multpl, valuation_day
+from ui.valuation import MarketValuation, index_peg, load_tickers, parse_multpl, parse_shiller_csv, valuation_day
 
 PT = ZoneInfo("America/Los_Angeles")
 
@@ -49,6 +49,43 @@ def test_parse_multpl_reads_every_month_oldest_first():
 def test_parse_multpl_refuses_a_page_without_the_monthly_table(page):
     with pytest.raises(ValueError):
         parse_multpl(page)
+
+
+def shiller_csv(months=700, last=datetime.date(2026, 12, 1)):
+    """A CSV like datasets/s-and-p-500's: oldest first, PE10 blank in its first years."""
+    rows, day = [], last
+    for i in range(months):
+        pe10 = "" if i >= months - 50 else f"{38.33 if i == 0 else 15 + i % 30:.2f}"
+        rows.append(f"{day.isoformat()},7405.98,,,337.94,5.07,7405.98,,,{pe10}")
+        day = (day - datetime.timedelta(days=1)).replace(day=1)
+    header = "Date,SP500,Dividend,Earnings,Consumer Price Index,Long Interest Rate,Real Price,Real Dividend,Real Earnings,PE10"
+    return "\n".join([header] + rows[::-1]) + "\n"
+
+
+def test_parse_shiller_csv_skips_the_blank_months():
+    series = parse_shiller_csv(shiller_csv())
+    assert len(series) == 650 and series[-1] == ("2026-12-01", 38.33) and series[0][0] < series[1][0]
+    for text in ("", "404: Not Found", shiller_csv(months=100), shiller_csv().replace("PE10", "CAPE")):
+        with pytest.raises(ValueError):
+            parse_shiller_csv(text)
+
+
+def test_fetch_shiller_falls_back_when_multpl_is_down():
+    asked = []
+
+    def get(down):
+        def _get(url):
+            asked.append(url)
+            if url in down:
+                raise TimeoutError("curl: (28) Connection timed out")
+            return multpl_page() if url == val.SHILLER_URL else shiller_csv()
+        return _get
+    assert val.fetch_shiller(get(()))[0] == val.SHILLER_URL and asked == [val.SHILLER_URL]  # up: the backup isn't asked
+    source, series = val.fetch_shiller(get((val.SHILLER_URL,)))
+    assert source == val.SHILLER_CSV_URL and series[-1] == ("2026-12-01", 38.33)
+    assert val.fetch_shiller(lambda url: shiller_csv())[0] == val.SHILLER_CSV_URL  # up, but not its table
+    with pytest.raises(RuntimeError, match="multpl.com: TimeoutError.*datahub.io: TimeoutError"):
+        val.fetch_shiller(get((val.SHILLER_URL, val.SHILLER_CSV_URL)))
 
 
 def test_index_peg_is_the_cap_weighted_harmonic_mean_of_pegs():
@@ -132,7 +169,7 @@ def make(tmp_path, table, throttle=(), shiller=None, reference=(), **kw):
     tickers.write_text("# test index\n" + "\n".join(table) + "\n\n")
     yahoo = FakeYahoo(table, throttle)
     mv = MarketValuation(str(tmp_path / "cache"), tickers_file=str(tickers), reference=reference, pause_s=0,
-                         fetch_shiller=shiller or (lambda: parse_multpl(multpl_page())),
+                         fetch_shiller=shiller or (lambda: (val.SHILLER_URL, parse_multpl(multpl_page()))),
                          fetch_constituent=yahoo.fetch, yahoo_429s=yahoo.count, **kw)
     return mv, yahoo
 
@@ -228,6 +265,23 @@ def test_failed_run_keeps_the_last_chart(tmp_path):
     mv._run("shiller", "2026-10-09")
     assert mv.shiller["day"] == "2026-10-08" and mv.snapshot()["shiller"]["value"] == 41.73
     assert "shiller" in mv._failed_at and mv._running == {}
+
+
+def test_backup_source_never_steps_back_and_is_credited(tmp_path, monkeypatch, capsys):
+    credits, plot = [], charts.plot_shiller_pe
+    monkeypatch.setattr(charts, "plot_shiller_pe", lambda *a, source: credits.append(source) or plot(*a, source=source))
+    mv, _ = make(tmp_path, TABLE)
+    mv.refresh_shiller("2026-10-09")  # multpl.com's estimate of Oct 9
+    mv._fetch_shiller = lambda: (val.SHILLER_CSV_URL, parse_shiller_csv(shiller_csv(last=datetime.date(2026, 10, 1))))
+    mv._run("shiller", "2026-10-12")  # multpl.com down, the backup only has October 1: the estimate stays
+    assert mv.shiller["day"] == "2026-10-12" and mv.snapshot()["shiller"]["date"] == "2026-10-09"
+    mv._fetch_shiller = lambda: (val.SHILLER_CSV_URL, parse_shiller_csv(shiller_csv()))
+    mv._run("shiller", "2026-12-04")  # still down, the backup is newer by now
+    assert mv.snapshot()["shiller"]["value"] == 38.33 and mv.shiller["source"] == val.SHILLER_CSV_URL
+    assert credits == ["Robert Shiller · multpl.com"] * 2 + ["Robert Shiller · datahub.io"]
+    assert capsys.readouterr().err == "" and not mv._failed_at
+    mv._run("shiller", "2027-03-01")  # the backup stopped updating too: that is a failure, said so
+    assert "newest Shiller PE is from 2026-12-01" in capsys.readouterr().err and mv.shiller["day"] == "2026-12-04"
 
 
 def test_snapshot_and_images(tmp_path):
