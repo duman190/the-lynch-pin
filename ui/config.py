@@ -37,9 +37,10 @@ def local_env(name, files=None):
 
 def switchboard():
     """The Mac mini M6's inference switchboard (github.com/duman190/inference-switchboard), e.g. ``http://<its Tailscale
-    IP>``: one model in memory at a time, picked by port. 8001: Qwen4-35B-A3B on Splash (4 streams), the online model;
-    8002: Qwen3.8-Flash-Next on Splash (one request at a time), the nightly pre-cache's. Set ``LYNCH_SWITCHBOARD`` in
-    the environment or a git-ignored activate script, never in the repo. Unset: LM Studio on this machine, as before."""
+    IP>``: one model in memory at a time, picked by port. 8001: Qwen4-35B-A3B on Splash (4 streams), the online model
+    (reasoning off) and nightly pre-cache model (reasoning xhigh, 4 at a time, zero model swaps). Set
+    ``LYNCH_SWITCHBOARD`` in the environment or a git-ignored activate script, never in the repo. Unset: LM Studio on
+    this machine, as before."""
     return local_env("LYNCH_SWITCHBOARD").rstrip("/")
 
 
@@ -129,19 +130,21 @@ class Settings:
         "LYNCH_LLM_BASE_URL", "{sb}:8001", "http://127.0.0.1:1234"))
     llm_model: str = field(default_factory=lambda: _llm_default(
         "LYNCH_LLM_MODEL", "mlx-community/Qwen4-35B-A3B-4bit", ""))
-    # The nightly pre-cache's model (ui/precache.py): its AI overviews are written on this endpoint instead, one at a
-    # time; afterwards the online model above is primed again (the switchboard swapped it out). Empty = the online model.
-    # With LYNCH_SWITCHBOARD: Qwen3.8-Flash-Next on its port 8002 (Splash 1.7.7, ~11 s an overview on the M6).
-    cache_llm_base_url: str = field(default_factory=lambda: _llm_default("LYNCH_CACHE_LLM_URL", "{sb}:8002", ""))
-    cache_llm_model: str = field(default_factory=lambda: os.environ.get(
-        "LYNCH_CACHE_LLM_MODEL", "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:Q2_0"))
+    # The nightly pre-cache's model (ui/precache.py): its AI overviews are written on this endpoint instead, with its
+    # own reasoning effort (cache_llm_reasoning, default xhigh) and concurrency (precache_parallel, default 4);
+    # afterwards the online model above is primed again. Empty = the online model (same reasoning setting).
+    # With LYNCH_SWITCHBOARD: Qwen4-35B-A3B on port 8001 at xhigh reasoning (zero model swaps, 4 streams at once).
+    cache_llm_base_url: str = field(default_factory=lambda: _llm_default("LYNCH_CACHE_LLM_URL", "{sb}:8001", ""))
+    cache_llm_model: str = field(default_factory=lambda: _llm_default(
+        "LYNCH_CACHE_LLM_MODEL", "mlx-community/Qwen4-35B-A3B-4bit", ""))
+    cache_llm_reasoning: str = field(
+        default_factory=lambda: os.environ.get("LYNCH_CACHE_LLM_REASONING", "xhigh").strip().lower())
     llm_ctx: int = field(default_factory=lambda: _env_int("LYNCH_LLM_CTX", 65536))
     # Output budget incl. reasoning tokens of thinking models (the model stops as soon as it is done)
     llm_max_tokens: int = field(default_factory=lambda: _env_int("LYNCH_LLM_MAX_TOKENS", 8192))
     llm_timeout: int = field(default_factory=lambda: _env_int("LYNCH_LLM_TIMEOUT", 600))
-    # Thinking models: "off" sends reasoning_effort="none" (documented switch for Qwen3.6 Splash and
-    # OpenAI-style servers; retried without it if the server rejects the field), "on" leaves the
-    # server default.
+    # Thinking models: "off"/"none" sends reasoning_effort="none", "low".."xhigh" sends that effort level
+    # (retried without it if the server rejects the field), "on" leaves the server default.
     llm_reasoning: str = field(default_factory=lambda: os.environ.get("LYNCH_LLM_REASONING", "off").strip().lower())
     # AI overviews streamed at once (one AI worker each). Splash and LM Studio batch parallel requests: more streams
     # raise total tokens/s but slow each stream down (see "Local AI tuning" in ui/README.md). 4: the switchboard
@@ -169,9 +172,10 @@ class Settings:
     # FMP multi-source growth: auto = on when FMP_API_KEY is set, or on / off
     enrich: str = field(default_factory=lambda: _enrich_mode(os.environ.get("LYNCH_UI_ENRICH", "auto")))
     # Nightly pre-cache (ui/precache.py, needs the stats page: --lan / --public): right after midnight, analyse the
-    # N most looked-up tickers of the last 30 days, one at a time with their AI overviews, written by the
-    # cache_llm model when it is up (0 = off)
+    # N most looked-up tickers of the last 30 days (precache_parallel at a time) with their AI overviews, written by
+    # cache_llm when it is up (0 = off)
     precache: int = field(default_factory=lambda: _env_int("LYNCH_UI_PRECACHE", 50))
+    precache_parallel: int = field(default_factory=lambda: _env_int("LYNCH_UI_PRECACHE_PARALLEL", 4))
     # FMP requests the portal may make in any rolling 24 h (free plan: 250 a day; 10 left for the daily scans)
     fmp_limit: int = field(default_factory=lambda: _env_int("LYNCH_UI_FMP_LIMIT", 240))
     # --public: cold lookups one visitor (IP; IPv6 /64) may have running or queued at once. 2 of the ~160 a minute

@@ -4,16 +4,15 @@ up most over the last month, so tomorrow's first lookups are answered from the c
     python -m ui.server --lan              # pre-caches up to 50 tickers each night (--precache N, 0 = off)
 
 The list is the stats page's (ui/stats.py, so --lan or --public): the ``count`` most looked-up tickers in the
-last 30 days, errors left out; fewer when fewer were looked up. They run one at a time, and with the AI
-overview on the next ticker starts only once the previous one's overview is finished, so the model keeps
-up and visitors' lookups at night wait behind at most one ticker. Pre-cache lookups are not visitors': they
-don't count on the stats page or in the cache's hit rate. They do spend the usual Yahoo calls and, with
-enrichment on, FMP requests (within the portal's 24 h cap, ui/fmp_budget.py).
+last 30 days, errors left out; fewer when fewer were looked up. Up to ``parallel`` tickers run at once (default 4,
+matching Splash's 4-stream batch), and each slot starts the next ticker only once the previous one's overview is
+finished. Pre-cache lookups are not visitors': they don't count on the stats page or in the cache's hit rate. They
+do spend the usual Yahoo calls and, with enrichment on, FMP requests (within the portal's 24 h cap, ui/fmp_budget.py).
 
-The overviews are written by the pre-cache's own model (--cache-llm-url: Qwen3.8-Flash-Next on Splash behind the
-switchboard: ~14 s a ticker with its analysis on the M6, ~12 min for 50) while it answers, else by the online model.
-On the switchboard that swaps the online model out, so once the run is over the online model (--llm-url) is primed
-again: the swap back and the system prompt's prefill happen now, not on the first visitor's overview.
+The overviews are written by the pre-cache's own client (--cache-llm-url, --cache-llm-reasoning: by default
+Qwen4-35B-A3B on switchboard port 8001 with ``xhigh`` reasoning, 4 streams at once, zero model swaps) while it answers,
+else by the online model. Once the run is over, the online model (--llm-url) is primed again so the morning's first
+visitor gets a warm prefix cache (and, if a separate overnight model was configured, the swap back happens now).
 """
 import datetime as _dt
 import threading
@@ -24,9 +23,12 @@ TICKER_TIMEOUT = 1800.0  # a ticker (analysis + AI overview) that takes longer i
 
 
 class Precacher:
-    def __init__(self, jobs, stats, count=50, days=30, now=_dt.datetime.now):
+    def __init__(self, jobs, stats, count=50, days=30, now=_dt.datetime.now, parallel=None):
         self.jobs, self.stats, self.count, self.days = jobs, stats, max(0, int(count)), days
         self._now = now
+        if parallel is None:
+            parallel = getattr(getattr(jobs, "settings", None), "precache_parallel", 4)
+        self.parallel = max(1, int(parallel or 1))
         self._stop = threading.Event()
         self._thread = None
         self.last = None  # summary of the last run, for /api/health
@@ -57,17 +59,45 @@ class Precacher:
         tickers = self.stats.top_tickers(self.count, self.days)
         ai = self.jobs.llm is not None
         cache = getattr(self.jobs, "cache_llm", None) if ai else None
+        workers = min(self.parallel, len(tickers)) if tickers else 1
+        how = f", {workers} at a time" if workers > 1 else ""
         print(f"🌙 Pre-cache: {len(tickers)} most looked-up tickers of the last {self.days} days"
-              f"{', each with its AI overview' if ai else ''}{self._writer(cache) if ai else ''}", flush=True)
+              f"{', each with its AI overview' if ai else ''}{self._writer(cache) if ai else ''}{how}", flush=True)
         done = ai_done = 0
         outcomes = {}
-        for sym in tickers:
-            if self._stop.is_set() or self.jobs._stop:
-                break
-            outcome, ai_outcome = self.jobs.warm(sym, ai=ai, timeout=TICKER_TIMEOUT)
-            outcomes[outcome] = outcomes.get(outcome, 0) + 1
-            done += outcome in ("done", "cached")
-            ai_done += ai_outcome in ("done", "cached")
+        if workers <= 1:
+            for sym in tickers:
+                if self._stop.is_set() or self.jobs._stop:
+                    break
+                outcome, ai_outcome = self.jobs.warm(sym, ai=ai, timeout=TICKER_TIMEOUT)
+                outcomes[outcome] = outcomes.get(outcome, 0) + 1
+                done += outcome in ("done", "cached")
+                ai_done += ai_outcome in ("done", "cached")
+        else:
+            it = iter(tickers)
+            lock = threading.Lock()
+
+            def work():
+                nonlocal done, ai_done
+                while True:
+                    if self._stop.is_set() or self.jobs._stop:
+                        return
+                    with lock:
+                        sym = next(it, None)
+                    if sym is None:
+                        return
+                    outcome, ai_outcome = self.jobs.warm(sym, ai=ai, timeout=TICKER_TIMEOUT)
+                    with lock:
+                        outcomes[outcome] = outcomes.get(outcome, 0) + 1
+                        done += outcome in ("done", "cached")
+                        ai_done += ai_outcome in ("done", "cached")
+
+            threads = [threading.Thread(target=work, name=f"lynch-precache-{i}", daemon=True)
+                       for i in range(workers)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join()
         took = time.monotonic() - t0
         self.last = {"at": time.time(), "tickers": len(tickers), "analysed": done, "outcomes": outcomes,
                      "ai": ai_done if ai else None, "seconds": round(took)}
@@ -85,7 +115,9 @@ class Precacher:
             return " (the online model)"
         st = cache.status(force=True)
         if st.get("available"):
-            return f" written by {st.get('model')} (--cache-llm-url)"
+            r = st.get("reasoning")
+            extra = f", reasoning={r}" if r else ""
+            return f" written by {st.get('model')} (--cache-llm-url{extra})"
         return f" — the overnight model is unavailable ({st.get('reason')}): the online model writes them"
 
     def warm_online(self):

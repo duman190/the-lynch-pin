@@ -202,9 +202,13 @@ def _short(model_id):
     return s[:32]
 
 
+REASONING_EFFORTS = ("low", "medium", "high", "xhigh")
+REASONING_CHOICES = ("off", "on", "none", *REASONING_EFFORTS)
+
+
 class LocalLLMClient:
     NAME = "LM Studio"  # in error messages (ui/gemini.py reuses this client for Gemini's OpenAI-compatible API)
-    SEND_REASONING_SWITCH = True  # reasoning "off" sends reasoning_effort=none
+    SEND_REASONING_SWITCH = True  # sends reasoning_effort ("none" for off, or "low".."xhigh")
     STATUS_TTL = 15.0
     PRIME_EVERY = 60.0  # seconds between system-prompt primes (see _prime)
 
@@ -214,6 +218,7 @@ class LocalLLMClient:
         self.http = session or requests.Session()
         self._clock = clock
         self._lock = threading.Lock()
+        self._prime_lock = threading.Lock()  # serializes cold prefix primes so parallel streams all reuse the prefix
         self._status = None
         self._status_at = -1e9
         self._autoloaded = False
@@ -335,11 +340,25 @@ class LocalLLMClient:
             pass
 
     # ── generation ───────────────────────────────────────────────────────────
+    def _reasoning_effort(self):
+        """The ``reasoning_effort`` value to send (``none`` / ``low``…``xhigh``), or None for server default."""
+        mode = (self.settings.llm_reasoning or "off").strip().lower()
+        if mode == "on" or not self._reasoning_field_ok:
+            return None
+        if mode in ("off", "none"):
+            return "none"
+        return mode if mode in REASONING_EFFORTS else None
+
     def reasoning_mode(self):
-        """"off" (reasoning_effort=none is sent), "on" (server default) or "unsupported" (server refused the field)."""
-        if self.settings.llm_reasoning != "off":
+        """"off" (reasoning_effort=none), "low"…"xhigh", "on" (server default) or "unsupported" (server refused it)."""
+        mode = (self.settings.llm_reasoning or "off").strip().lower()
+        if mode == "on":
             return "on"
-        return "off" if self._reasoning_field_ok else "unsupported"
+        if not self._reasoning_field_ok:
+            return "unsupported"
+        if mode in ("off", "none"):
+            return "off"
+        return mode if mode in REASONING_EFFORTS else "on"
 
     def autoload_pending(self):
         """True when the next generate() will first ask LM Studio to load the model (may take minutes)."""
@@ -370,8 +389,9 @@ class LocalLLMClient:
         payload = {"model": model, "messages": messages,
                    "temperature": 0.6, "max_tokens": budget,
                    "stream": True, "stream_options": {"include_usage": True}}
-        if self.SEND_REASONING_SWITCH and self.reasoning_mode() == "off":
-            payload["reasoning_effort"] = "none"  # "a switch, not a dial": none turns thinking off
+        effort = self._reasoning_effort() if self.SEND_REASONING_SWITCH else None
+        if effort:
+            payload["reasoning_effort"] = effort
         r = self._post_chat(payload)
         if "reasoning_effort" in payload and self._rejects_reasoning(r):
             r.close()  # this server does not know the switch: remember and go without it
@@ -397,7 +417,7 @@ class LocalLLMClient:
             with self._lock:  # JIT-loaded just now: re-probe so the real context window is used next
                 self._status_at = -1e9
         meta = {"model": served or model, "finish_reason": finish, "max_tokens": budget, "prompt_tokens_est": est,
-                "reasoning": "off" if "reasoning_effort" in payload else self.reasoning_mode(),
+                "reasoning": self.reasoning_mode(),
                 "ctx": ctx, "usage": usage or {}, "metrics": meter.metrics(),
                 "elapsed_s": meter.metrics()["elapsed_s"]}
         return content.strip(), meta
@@ -422,25 +442,34 @@ class LocalLLMClient:
 
         Returns the reply's ``(HTTP status, usage)``, or None when nothing was sent or nothing came back."""
         key = (model, system["content"])
-        with self._lock:
-            if not force and (self._primed == key or self._clock() - self._primed_at < self.PRIME_EVERY):
+        if not force:
+            with self._lock:
+                if self._primed == key or self._clock() - self._primed_at < self.PRIME_EVERY:
+                    return None
+        with self._prime_lock:
+            with self._lock:
+                if not force and (self._primed == key or self._clock() - self._primed_at < self.PRIME_EVERY):
+                    return None
+            payload = {"model": model, "messages": [system, {"role": "user", "content": ""}], "max_tokens": 1,
+                       "temperature": 0, "stream": False}
+            effort = self._reasoning_effort() if self.SEND_REASONING_SWITCH else None
+            if effort:
+                payload["reasoning_effort"] = effort
+            try:
+                r = self.http.post(f"{self.base}/v1/chat/completions", json=payload, timeout=(3, timeout))
+            except requests.RequestException:
+                with self._lock:
+                    self._primed, self._primed_at = key, self._clock()
                 return None
-            self._primed, self._primed_at = key, self._clock()
-        payload = {"model": model, "messages": [system, {"role": "user", "content": ""}], "max_tokens": 1,
-                   "temperature": 0, "stream": False}
-        if self.reasoning_mode() == "off":
-            payload["reasoning_effort"] = "none"
-        try:
-            r = self.http.post(f"{self.base}/v1/chat/completions", json=payload, timeout=(3, timeout))
-        except requests.RequestException:
-            return None
-        try:
-            usage = r.json().get("usage") if r.status_code == 200 else None
-        except (ValueError, AttributeError):
-            usage = None
-        finally:
-            r.close()
-        return r.status_code, usage or {}
+            try:
+                usage = r.json().get("usage") if r.status_code == 200 else None
+            except (ValueError, AttributeError):
+                usage = None
+            finally:
+                r.close()
+                with self._lock:
+                    self._primed, self._primed_at = key, self._clock()
+            return r.status_code, usage or {}
 
     def warm_up(self, system=None):
         """Primes the portal's system prompt now, even if it was primed before. After the nightly pre-cache ran on
@@ -542,14 +571,16 @@ class LocalLLMClient:
 
 
 class CacheLLMClient(LocalLLMClient):
-    """The nightly pre-cache's model (``--cache-llm-url``): ``LocalLLMClient`` on a second endpoint, by default
-    Qwen3.8-Flash-Next on Splash behind the switchboard (one request at a time, ~11 s an overview on the M6). Same
-    context, token budget, reasoning switch, timeout and system-prompt priming (``cached_tokens: 288`` on Splash)
-    as the online model."""
+    """The nightly pre-cache's model (``--cache-llm-url``): ``LocalLLMClient`` with its own endpoint, reasoning effort
+    (default ``xhigh``) and concurrency (``--precache-parallel``, default 4). By default points at Qwen4-35B-A3B on
+    switchboard port 8001 (same model as online, zero swaps) with ``xhigh`` thinking and Splash prefix priming."""
 
     def __init__(self, settings, session=None, clock=time.monotonic):
+        parallel = max(1, int(getattr(settings, "precache_parallel", 4) or 1))
+        reasoning = getattr(settings, "cache_llm_reasoning", settings.llm_reasoning)
         s = dataclasses.replace(settings, llm_base_url=settings.cache_llm_base_url.rstrip("/"),
-                                llm_model=settings.cache_llm_model, llm_parallel=1, llm_autoload=False)
+                                llm_model=settings.cache_llm_model, llm_parallel=parallel,
+                                llm_reasoning=reasoning, llm_autoload=False)
         super().__init__(s, session=session, clock=clock)
 
 

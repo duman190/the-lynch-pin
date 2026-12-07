@@ -182,8 +182,8 @@ class PortalApp:
                     out["ai"].update(available=True, local_available=False, checking=False)
             if self.jobs is not None and self.jobs.cache_llm is not None:  # the nightly pre-cache's model
                 st = self.jobs.cache_llm.status(block=False)
-                out["ai"]["cache_llm"] = {k: st[k] for k in ("available", "checking", "model", "base_url", "reason")
-                                          if k in st}
+                out["ai"]["cache_llm"] = {k: st[k] for k in ("available", "checking", "model", "base_url",
+                                                             "reasoning", "reason") if k in st}
         if self.tv is not None:
             out["tv"] = self.tv.status()
         if self.jobs is not None:
@@ -937,17 +937,25 @@ def parse_args(argv=None):
                    help="model id (default mlx-community/Qwen4-35B-A3B-4bit with LYNCH_SWITCHBOARD; '' = the first model "
                         "the server lists)")
     p.add_argument("--cache-llm-url", default=s.cache_llm_base_url, metavar="URL",
-                   help="the nightly pre-cache's model: its AI overviews are written there, one at a time, then "
-                        "--llm-url is primed again (default: port 8002 of LYNCH_SWITCHBOARD, Qwen3.8-Flash-Next on "
-                        "Splash, ~11 s an overview; '' = the online model)")
+                   help="the nightly pre-cache's model: its AI overviews are written there with --cache-llm-reasoning "
+                        "and --precache-parallel streams, then --llm-url is primed again (default: port 8001 of "
+                        "LYNCH_SWITCHBOARD, Qwen4-35B-A3B; '' = the online model)")
     p.add_argument("--cache-llm-model", default=s.cache_llm_model,
-                   help="model id at --cache-llm-url (default ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:Q2_0; '' = the "
-                        "first model it lists)")
+                   help="model id at --cache-llm-url (default mlx-community/Qwen4-35B-A3B-4bit with LYNCH_SWITCHBOARD; "
+                        "'' = the first model it lists)")
+    p.add_argument("--cache-llm-reasoning",
+                   choices=("off", "on", "none", "low", "medium", "high", "xhigh"),
+                   default=s.cache_llm_reasoning if s.cache_llm_reasoning in ("off", "on", "none", "low", "medium",
+                                                                              "high", "xhigh") else "xhigh",
+                   help="thinking effort for nightly pre-cache overviews (default xhigh)")
     p.add_argument("--no-cache-llm", action="store_true", help="the online model writes the pre-cache's overviews too")
     p.add_argument("--llm-ctx", type=int, default=s.llm_ctx, help="context window in tokens (default 65536)")
     p.add_argument("--llm-max-tokens", type=int, default=s.llm_max_tokens)
-    p.add_argument("--llm-reasoning", choices=("off", "on"), default=s.llm_reasoning if s.llm_reasoning in ("off", "on")
-                   else "off", help="thinking for reasoning models: off sends reasoning_effort=none (default off)")
+    p.add_argument("--llm-reasoning", choices=("off", "on", "none", "low", "medium", "high", "xhigh"),
+                   default=s.llm_reasoning if s.llm_reasoning in ("off", "on", "none", "low", "medium", "high",
+                                                                  "xhigh") else "off",
+                   help="thinking for reasoning models: off/none sends reasoning_effort=none, low..xhigh sends that "
+                        "effort, on uses server default (default off)")
     p.add_argument("--llm-parallel", type=int, default=s.llm_parallel,
                    help=f"AI overviews generated at once (default {s.llm_parallel}: the switchboard admits 4 per Splash "
                         "model; see ui/README.md, Local AI tuning)")
@@ -973,8 +981,11 @@ def parse_args(argv=None):
                         "day minus 10 for the daily scans); past it lookups are not enriched")
     p.add_argument("--precache", type=int, default=s.precache, metavar="N",
                    help="right after the cache resets at midnight, analyse the N most looked-up tickers of the "
-                        "last 30 days, one at a time with their AI overviews by --cache-llm-url (default 50: ~12 "
-                        "min on Flash-Next; 0 = off; needs the stats page, i.e. --lan or --public)")
+                        "last 30 days (--precache-parallel at a time) with AI overviews by --cache-llm-url "
+                        "(default 50; 0 = off; needs the stats page, i.e. --lan or --public)")
+    p.add_argument("--precache-parallel", type=int, default=s.precache_parallel, metavar="N",
+                   help=f"tickers warmed at once by the nightly pre-cache (default {s.precache_parallel}: matches "
+                        "Splash's 4-stream batch on Qwen4-35B-A3B)")
     p.add_argument("--benchmark", default=s.benchmark, help="index for the 6M edge backtest (default SPY)")
     p.add_argument("--edge", action="store_true", default=s.edge,
                    help="run the 6M directional edge backtest for each ticker (off by default: ~2.5 s of CPU a lookup)")
@@ -1022,6 +1033,7 @@ def parse_args(argv=None):
     s.llm_base_url, s.llm_model, s.llm_ctx = a.llm_url.rstrip("/"), a.llm_model, a.llm_ctx
     s.cache_llm_base_url = "" if a.no_cache_llm else a.cache_llm_url.strip().rstrip("/")
     s.cache_llm_model = a.cache_llm_model
+    s.cache_llm_reasoning = a.cache_llm_reasoning
     s.llm_max_tokens, s.llm_autoload, s.llm_reasoning = a.llm_max_tokens, a.llm_autoload, a.llm_reasoning
     s.llm_parallel = max(1, a.llm_parallel)
     s.llm_rpm = max(0, a.llm_rpm)
@@ -1032,6 +1044,7 @@ def parse_args(argv=None):
     s.enrich = a.enrich
     s.fmp_limit = max(0, a.fmp_limit)
     s.precache = max(0, a.precache)
+    s.precache_parallel = max(1, a.precache_parallel)
     s.workers = max(0, a.workers)
     s.tv, s.tv_viewers, s.tv_yahoo_rpm = s.tv and not a.no_tv, max(0, a.tv_viewers), max(0, a.tv_yahoo_rpm)
     s.tv_live = max(0, a.tv_live)
@@ -1134,12 +1147,15 @@ def main(argv=None):
     precacher = None
     if app.jobs is not None and app.stats is not None and settings.precache:
         from ui.precache import Precacher
-        precacher = app.precacher = Precacher(app.jobs, app.stats, settings.precache).start()
+        precacher = app.precacher = Precacher(app.jobs, app.stats, settings.precache,
+                                              parallel=settings.precache_parallel).start()
         cache = app.jobs.cache_llm
+        how = f"{settings.precache_parallel} at a time" if settings.precache_parallel > 1 else "one at a time"
         print(f"🌙 Pre-cache: each night after the cache resets, the {settings.precache} most looked-up tickers "
-              f"of the last 30 days{' with their AI overviews' if app.llm is not None else ''}, one at a time"
+              f"of the last 30 days{' with their AI overviews' if app.llm is not None else ''}, {how}"
               + (f"; overviews by {cache.settings.llm_base_url} model={cache.settings.llm_model or '(auto)'} "
-                 f"(--cache-llm-url), then the online model is primed again" if cache is not None else ""),
+                 f"reasoning={cache.settings.llm_reasoning} (--cache-llm-url), then the online model is primed again"
+                 if cache is not None else ""),
               flush=True)
     if app.valuation is not None:
         print(f"📉 Market valuation: the Shiller PE each weekday at {settings.valuation_at}, the S&P 500 forward PEG "

@@ -298,11 +298,12 @@ class JobManager:
         self.gemini_workers = 0 if gemini is None else max(1, int(budget.rpm if budget is not None
                                                                   else getattr(settings, "gemini_rpm", 15)))
         self.gemini_deadline = float(getattr(settings, "gemini_timeout", 120)) + 30  # one attempt (+connect) + slack
-        # The nightly pre-cache's model (ui.llm.CacheLLMClient, --cache-llm-url): one worker, as the pre-cache writes one
-        # overview at a time (and Strata takes one request at a time)
+        # The nightly pre-cache's model (ui.llm.CacheLLMClient, --cache-llm-url): up to --precache-parallel streams
+        # at once (default 4 on Splash for Qwen4-35B-A3B at xhigh reasoning)
         self.cache_llm = cache_llm
         self._cache_queue = collections.deque()
-        self.cache_workers = 0 if cache_llm is None else 1
+        self.cache_workers = 0 if cache_llm is None else max(
+            1, int(getattr(getattr(cache_llm, "settings", None), "llm_parallel", 1) or 1))
         self._ai_pool = {}  # ai worker token → "local" | "gemini" | "cache"
         # Today's complete overviews by ticker: never generated twice a day, even after a ↻ Refresh or an eviction
         self._ai_final, self._ai_final_day = {}, None

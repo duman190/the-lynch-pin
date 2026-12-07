@@ -16,9 +16,9 @@ A local model that is offline counts as full, so its share goes to Gemini; with 
 The Portfolio Analyzer's verdicts (ui/portfolio.py) are admitted here too, in the same window and against the same
 backlog, but written outside the JobManager (``outside_slots``): one at a time on the local model (a portfolio prompt
 carries every position's brief), the next ones on Gemini, then the Quick overview. They count until ``finished``.
-The nightly pre-cache (``warm``) goes to its own model (--cache-llm-url: "cache") while that one answers, outside the
-window: it loads another model, not the online one. Otherwise it uses the local model and is never paused by the
-window (it runs one ticker at a time); those requests still count, so visitors see the load. It never uses Gemini.
+The nightly pre-cache (``warm``) goes to its own client (--cache-llm-url, --cache-llm-reasoning: "cache") while that
+one answers, outside the online minute window. Otherwise it uses the local model and is never paused by the window;
+those requests still count, so visitors see the load. It never uses Gemini.
 """
 import collections
 import math

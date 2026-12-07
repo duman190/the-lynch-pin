@@ -42,16 +42,16 @@ def test_defaults_are_configurable(monkeypatch):
 
 
 def test_switchboard_defaults(monkeypatch, tmp_path):
-    """With LYNCH_SWITCHBOARD (the Mac mini's address, kept out of the repo) the online model is Qwen4-35B-A3B on port
-    8001 and the pre-cache's Qwen3.8-Flash-Next on port 8002; outside the environment it is read from a git-ignored
-    activate script. conftest sets it empty: LM Studio's defaults, no pre-cache model."""
+    """With LYNCH_SWITCHBOARD (the Mac mini's address, kept out of the repo) both online (reasoning off) and nightly
+    pre-cache (reasoning xhigh, 4 at a time) use Qwen4-35B-A3B on port 8001 (zero model swaps); outside the environment
+    it is read from a git-ignored activate script. conftest sets it empty: LM Studio's defaults, no pre-cache model."""
     from ui import config
     assert (Settings().llm_base_url, Settings().cache_llm_base_url) == ("http://127.0.0.1:1234", "")
     monkeypatch.setenv("LYNCH_SWITCHBOARD", "http://100.64.0.1/")
     s = Settings()
     assert (s.llm_base_url, s.llm_model) == ("http://100.64.0.1:8001", "mlx-community/Qwen4-35B-A3B-4bit")
-    assert (s.cache_llm_base_url, s.cache_llm_model) == (
-        "http://100.64.0.1:8002", "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:Q2_0")
+    assert (s.cache_llm_base_url, s.cache_llm_model, s.cache_llm_reasoning, s.precache_parallel) == (
+        "http://100.64.0.1:8001", "mlx-community/Qwen4-35B-A3B-4bit", "xhigh", 4)
     assert (s.llm_rpm, s.llm_parallel) == (40, 4)  # Qwen4-35B-A3B's 1-minute point with the switchboard's 4 streams
     monkeypatch.setenv("LYNCH_LLM_BASE_URL", "http://10.0.0.5:1234")  # an explicit setting wins
     monkeypatch.setenv("LYNCH_CACHE_LLM_URL", "")                     # "" = the online model pre-caches
@@ -63,7 +63,7 @@ def test_switchboard_defaults(monkeypatch, tmp_path):
     env = tmp_path / "activate"
     env.write_text('export GEMINI_API_KEY=x\nexport LYNCH_SWITCHBOARD="http://100.64.0.1"  # the mini\n')
     monkeypatch.setattr(config, "LOCAL_ENV_FILES", (str(tmp_path / "missing"), str(env)))
-    assert config.switchboard() == "http://100.64.0.1" and Settings().cache_llm_base_url == "http://100.64.0.1:8002"
+    assert config.switchboard() == "http://100.64.0.1" and Settings().cache_llm_base_url == "http://100.64.0.1:8001"
     monkeypatch.setattr(config, "LOCAL_ENV_FILES", (str(tmp_path / "missing"),))
     assert (Settings().llm_base_url, Settings().llm_model) == ("http://127.0.0.1:1234", "")
 
@@ -74,8 +74,11 @@ def test_cli_overrides():
                        "--llm-reasoning", "on"])
     assert (s.llm_model, s.llm_ctx, s.llm_base_url, s.llm_reasoning) == ("qwen3-8b", 16384, "http://10.0.0.5:8080", "on")
     assert parse_args([])[0].llm_reasoning == "off"
-    s, _ = parse_args(["--cache-llm-url", " http://10.0.0.5:8002/ ", "--cache-llm-model", ""])
-    assert (s.cache_llm_base_url, s.cache_llm_model) == ("http://10.0.0.5:8002", "")
+    assert parse_args(["--llm-reasoning", "xhigh"])[0].llm_reasoning == "xhigh"
+    s, _ = parse_args(["--cache-llm-url", " http://10.0.0.5:8002/ ", "--cache-llm-model", "",
+                       "--cache-llm-reasoning", "high", "--precache-parallel", "2"])
+    assert (s.cache_llm_base_url, s.cache_llm_model, s.cache_llm_reasoning, s.precache_parallel) == (
+        "http://10.0.0.5:8002", "", "high", 2)
     assert parse_args(["--cache-llm-url", "http://10.0.0.5:8002", "--no-cache-llm"])[0].cache_llm_base_url == ""
 
 
@@ -103,6 +106,16 @@ def test_reasoning_off_sends_switch_and_skips_thinking(settings, lm):
 def test_reasoning_on_leaves_server_default(settings, lm):
     text, meta = L.LocalLLMClient(settings).generate("- MSFT: x")
     assert "reasoning_effort" not in lm[1]["requests"][-1][1] and meta["metrics"]["reasoning_tokens"] > 0
+
+
+def test_reasoning_effort_levels_sent_on_prime_and_generate(settings, lm):
+    settings.llm_reasoning = "xhigh"
+    c = L.LocalLLMClient(settings)
+    text, meta = c.generate(L.build_portal_messages(_analysed(settings)))
+    chats = [r for p, r in lm[1]["requests"] if p == "/v1/chat/completions"]
+    assert len(chats) == 2 and all(r["reasoning_effort"] == "xhigh" for r in chats)
+    assert meta["reasoning"] == "xhigh" and c.status()["reasoning"] == "xhigh"
+    assert meta["metrics"]["reasoning_tokens"] > 0 and text.startswith("🤖:")
 
 
 def test_server_rejecting_reasoning_switch_falls_back_once(settings, lm):
@@ -679,15 +692,17 @@ def test_warm_up_primes_again_after_the_night(settings, lm):
 
 
 def test_cache_llm_client_has_its_own_endpoint_and_primes(settings, lm):
-    """The pre-cache's model (--cache-llm-url): runs on Splash now, so it primes the shared system prompt once."""
+    """The pre-cache's client (--cache-llm-url): uses cache_llm_reasoning (default xhigh), precache_parallel streams
+    (default 4), and primes the shared system prompt once for Splash."""
     settings.cache_llm_base_url, settings.cache_llm_model = lm[0] + "/", ""
     settings.llm_base_url = "http://127.0.0.1:9"  # the online model is not asked
     c = L.CacheLLMClient(settings)
-    assert c.base == lm[0] and c.settings.llm_parallel == 1 and c.settings.llm_reasoning == settings.llm_reasoning
-    text, _ = c.generate(L.build_portal_messages(_analysed(settings)))
+    assert c.base == lm[0] and c.settings.llm_parallel == 4 and c.settings.llm_reasoning == "xhigh"
+    text, meta = c.generate(L.build_portal_messages(_analysed(settings)))
     chats = [r for path, r in lm[1]["requests"] if path == "/v1/chat/completions"]
     assert text and len(chats) == 2 and chats[0]["messages"][-1]["content"] == "" and chats[0]["max_tokens"] == 1
-    assert chats[1]["messages"][-1]["content"]
+    assert chats[0]["reasoning_effort"] == "xhigh" and chats[1]["reasoning_effort"] == "xhigh"
+    assert chats[1]["messages"][-1]["content"] and meta["reasoning"] == "xhigh"
     assert settings.llm_base_url == "http://127.0.0.1:9"  # the portal's own settings untouched
 
 
