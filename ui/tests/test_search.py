@@ -37,8 +37,9 @@ def test_format_stats_parses_and_derives_sd():
     st = format_stats(fakes.MSFT_ROW)
     assert st["growth_pct"] == 13.0 and st["Base"] == 13.5 and st["Bear"] == 12.1
     assert st["SD"] == pytest.approx(abs((1.68 - 1.72) / -0.19))
-    assert st["display"]["Base"] == "13.5%"
+    assert st["display"]["Base"] == "13.5%" and st["div_yield"] is None
     assert format_stats(dict(fakes.MSFT_ROW, Dev_SD=0.0))["SD"] is None
+    assert format_stats({"DivYield": "2.5%", "Base": "12.0%"})["div_yield"] == 2.5
 
 
 def test_full_pipeline(settings):
@@ -67,18 +68,18 @@ def test_flagged_row(settings):
     assert os.path.basename(r["plot_file"]) == "RISK_valuation.png"
 
 
-@pytest.mark.parametrize("info,reason", [
-    ({"quoteType": "ETF", "regularMarketPrice": 500.0}, "not an operating company"),
-    (dict(fakes.MSFT_INFO, forwardPE=-3.0), "forward earnings"),
-    (dict(fakes.MSFT_INFO, forwardPE=None), "forward earnings"),
-    (fakes.MSFT_INFO, "growth estimate"),  # engine returns None
-])
-def test_nodata_still_runs_grades_and_technicals(settings, info, reason):
-    eng = type("E", (fakes.FakeEngine,), {"infos": {"ZZZ": info}, "rows": {}})
-    r = TickerAnalyzer(settings, backends=fakes.backends(engine=eng)).run("ZZZ")
-    assert r["status"] == "nodata" and reason in r["reason"]
-    assert r["stages"]["stats"] == "skipped" and r["stages"]["plot"] == "skipped"
-    assert r["stages"]["technicals"] == "done" and r["technicals"]["signal"] == "BULLISH"
+def test_nodata_still_runs_grades_and_technicals(settings):
+    for info, reason in [
+        ({"quoteType": "ETF", "regularMarketPrice": 500.0}, "not an operating company"),
+        (dict(fakes.MSFT_INFO, forwardPE=-3.0), "forward earnings"),
+        (dict(fakes.MSFT_INFO, forwardPE=None), "forward earnings"),
+        (fakes.MSFT_INFO, "growth estimate"),  # engine returns None
+    ]:
+        eng = type("E", (fakes.FakeEngine,), {"infos": {"ZZZ": info}, "rows": {}})
+        r = TickerAnalyzer(settings, backends=fakes.backends(engine=eng)).run("ZZZ")
+        assert r["status"] == "nodata" and reason in r["reason"]
+        assert r["stages"]["stats"] == "skipped" and r["stages"]["plot"] == "skipped"
+        assert r["stages"]["technicals"] == "done" and r["technicals"]["signal"] == "BULLISH"
 
 
 def test_unknown_symbol_skips_everything(settings):
@@ -274,17 +275,13 @@ def test_ticker_api_end_to_end(api):
     assert h["features"]["search"] is True and h["cache"]["size"] == 1
 
 
-@pytest.mark.parametrize("path", ["/api/ticker/", "/api/ticker/1ABC", "/api/ticker/TOOLONGTICKER",
-                                  "/api/ticker/MS%20FT", "/api/ticker/MSFT/x", "/api/ticker/MSFT/ai/x",
-                                  "/api/ticker/..%2F..%2Fetc"])
-def test_ticker_api_rejects_bad_symbols(api, path):
-    r, _ = http_get(api[0], path)
-    assert r.status == 400
-
-
-def test_plot_routes_404(api):
+def test_ticker_and_plot_routes_reject_bad_requests(api):
+    for path in ["/api/ticker/", "/api/ticker/1ABC", "/api/ticker/TOOLONGTICKER",
+                 "/api/ticker/MS%20FT", "/api/ticker/MSFT/x", "/api/ticker/MSFT/ai/x",
+                 "/api/ticker/..%2F..%2Fetc"]:
+        assert http_get(api[0], path)[0].status == 400, path
     for p in ["/plots/MSFT.png", "/plots/../x.png", "/plots/MSFT.gif", "/plots/1BAD.png"]:
-        assert http_get(api[0], p)[0].status == 404
+        assert http_get(api[0], p)[0].status == 404, p
 
 
 def test_busy_maps_to_429(settings):
@@ -336,50 +333,39 @@ def test_snapshot_is_isolated_from_worker_mutation(settings):
 
 
 # ── growth enrichment flag ──────────────────────────────────────────────────
-def test_enrich_auto_follows_fmp_key(monkeypatch):
+def test_enrich_and_cache_config_cli(monkeypatch):
+    from ui.server import parse_args
     s = Settings()
     assert s.enrich == "auto" and s.enrich_enabled is False
     monkeypatch.setenv("FMP_API_KEY", "k")
     assert s.enrich_enabled is True
     s.enrich = "off"
     assert s.enrich_enabled is False
-
-
-@pytest.mark.parametrize("raw,mode", [("1", "on"), ("yes", "on"), ("0", "off"), ("off", "off"), ("auto", "auto"),
-                                      ("junk", "auto")])
-def test_enrich_env_values(monkeypatch, raw, mode):
-    monkeypatch.setenv("LYNCH_UI_ENRICH", raw)
-    assert Settings().enrich == mode
-
-
-def test_cli_enrich_and_cache_defaults():
-    from ui.server import parse_args
+    for raw, mode in [("1", "on"), ("yes", "on"), ("0", "off"), ("off", "off"), ("auto", "auto"), ("junk", "auto")]:
+        monkeypatch.setenv("LYNCH_UI_ENRICH", raw)
+        assert Settings().enrich == mode, raw
+    monkeypatch.delenv("LYNCH_UI_ENRICH")
     assert (parse_args([])[0].enrich, parse_args([])[0].cache_capacity) == ("auto", 2500)
     s, _ = parse_args(["--enrich", "on", "--cache-size", "40"])
     assert (s.enrich, s.cache_capacity) == ("on", 40)
 
 
-def test_growth_marked_enriched_with_fmp_key(settings, monkeypatch):
+def test_growth_enrichment_flag(settings, monkeypatch):
+    fakes.FakeEngine.enrich_calls = []
+    r = TickerAnalyzer(settings, backends=fakes.backends()).run("MSFT")
+    assert fakes.FakeEngine.enrich_calls == [("MSFT", False)] and r["growth_enriched"] is False
+
     monkeypatch.setenv("FMP_API_KEY", "k")
     fakes.FakeEngine.enrich_calls = []
     r = TickerAnalyzer(settings, backends=fakes.backends()).run("MSFT")
     assert fakes.FakeEngine.enrich_calls == [("MSFT", True)] and r["growth_enriched"] is True
 
-
-def test_growth_marked_not_enriched_without_key(settings):
-    fakes.FakeEngine.enrich_calls = []
-    r = TickerAnalyzer(settings, backends=fakes.backends()).run("MSFT")
-    assert fakes.FakeEngine.enrich_calls == [("MSFT", False)] and r["growth_enriched"] is False
-
-
-def test_enrich_requested_but_fmp_had_no_estimates(settings, monkeypatch):
     class NoFMP(fakes.FakeEngine):
         def get_ticker_stats(self, enrich=False):
             row = super().get_ticker_stats(enrich)
             self._growth_sources = ["yahoo_peg"]  # FMP returned nothing usable
             return row
 
-    monkeypatch.setenv("FMP_API_KEY", "k")
     r = TickerAnalyzer(settings, backends=fakes.backends(engine=NoFMP)).run("MSFT")
     assert r["growth_enriched"] is False
 

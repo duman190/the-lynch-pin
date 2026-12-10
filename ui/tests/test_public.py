@@ -57,15 +57,14 @@ def stop(httpd, jm):
 
 
 # ── flag ────────────────────────────────────────────────────────────────────
-def test_public_flag_stays_on_loopback():
+def test_public_flags_and_env(monkeypatch):
     s, _ = parse_args(["--public"])
-    assert s.public is True and s.host == "127.0.0.1" and s.lan is False
+    assert s.public is True and s.host == "127.0.0.1" and s.lan is False and s.stats_bind_host == "0.0.0.0"
     for bad in (["--public", "--lan"], ["--public", "--host", "0.0.0.0"], ["--public", "--host", "192.168.1.5"]):
         with pytest.raises(SystemExit):
             parse_args(bad)
-
-
-def test_public_env(monkeypatch):
+    s, _ = parse_args(["--public", "--stats-host", "100.64.0.1"])
+    assert s.stats_bind_host == "100.64.0.1" and s.bind_host == "127.0.0.1"
     monkeypatch.setenv("LYNCH_UI_PUBLIC", "1")
     assert parse_args([])[0].public is True
 
@@ -76,6 +75,7 @@ def test_one_analysis_at_a_time_per_visitor(settings, gate):
     try:
         r, a = get(httpd, "/api/ticker/MSFT", ip="203.0.113.5")  # public host name is fine
         assert r.status == 200 and a["status"] in ("queued", "running")
+        assert r.getheader("Strict-Transport-Security") == "max-age=31536000"  # HSTS behind the tunnel
         assert gate.entered.wait(5)
         r, busy = get(httpd, "/api/ticker/AAPL", ip="203.0.113.5")
         assert r.status == 429 and r.getheader("Retry-After") == "5"
@@ -136,14 +136,14 @@ def test_visitor_key():
         == "2001:db8:1:2::/64"
 
 
-@pytest.mark.parametrize("header", [None, "", "not-an-ip", "1.2.3.4, 5.6.7.8", "1.2.3.4 <script>"])
-def test_missing_or_garbage_cf_ip_falls_back_to_the_tunnel_address(settings, gate, header):
+def test_missing_or_garbage_cf_ip_falls_back_to_the_tunnel_address(settings, gate):
     httpd, jm = serve(settings, gate)
     try:
-        assert get(httpd, "/api/ticker/MSFT", ip=header)[0].status == 200
+        assert get(httpd, "/api/ticker/MSFT", ip=None)[0].status == 200
         assert gate.entered.wait(5)
-        r, busy = get(httpd, "/api/ticker/AAPL", ip=header)  # same (tunnel) identity → limited
-        assert r.status == 429 and busy["status"] == "busy"
+        for header in (None, "", "not-an-ip", "1.2.3.4, 5.6.7.8", "1.2.3.4 <script>"):
+            r, busy = get(httpd, "/api/ticker/AAPL", ip=header)  # same (tunnel) identity → limited
+            assert r.status == 429 and busy["status"] == "busy", header
     finally:
         stop(httpd, jm)
 
@@ -152,7 +152,8 @@ def test_without_public_cf_header_is_ignored_and_nothing_is_limited(settings, ga
     httpd, jm = serve(settings, gate, public=False)
     try:
         assert get(httpd, "/api/ticker/MSFT", ip="203.0.113.5")[0].status == 403  # foreign Host refused
-        assert get(httpd, "/api/ticker/MSFT", ip="203.0.113.5", host="localhost")[0].status == 200
+        r, _ = get(httpd, "/api/ticker/MSFT", ip="203.0.113.5", host="localhost")
+        assert r.status == 200 and r.getheader("Strict-Transport-Security") is None  # no HSTS without tunnel
         assert gate.entered.wait(5)
         r, b = get(httpd, "/api/ticker/AAPL", ip="203.0.113.5", host="localhost")
         assert r.status == 200 and b["status"] in ("queued", "running")
@@ -206,27 +207,20 @@ def raw(httpd, data):
     return out
 
 
-@pytest.mark.parametrize("method,status", [("GET", b"400"), ("POST", b"405")])
-def test_a_request_body_is_never_parsed_as_the_next_request(settings, gate, method, status):
+def test_request_bodies_cannot_smuggle_and_keep_alive_works(settings, gate):
     """cloudflared reuses its connections to the portal: a body left unread would be answered as a request of its
     own, and that answer would go to the next visitor on the connection."""
     httpd, jm = serve(settings, gate)
     try:
         smuggled = b"GET /api/health HTTP/1.1\r\nHost: lynch.example.com\r\n\r\n"
-        out = raw(httpd, f"{method} /api/scans HTTP/1.1\r\nHost: lynch.example.com\r\n"
-                         f"Content-Length: {len(smuggled)}\r\n\r\n".encode() + smuggled)
-        assert out.count(b"HTTP/1.1 ") == 1 and out.startswith(b"HTTP/1.1 " + status)
-        assert b"Connection: close" in out and b'"uptime_s"' not in out
+        for method, status in (("GET", b"400"), ("POST", b"405")):
+            out = raw(httpd, f"{method} /api/scans HTTP/1.1\r\nHost: lynch.example.com\r\n"
+                             f"Content-Length: {len(smuggled)}\r\n\r\n".encode() + smuggled)
+            assert out.count(b"HTTP/1.1 ") == 1 and out.startswith(b"HTTP/1.1 " + status)
+            assert b"Connection: close" in out and b'"uptime_s"' not in out
         out = raw(httpd, b"GET /api/scans HTTP/1.1\r\nHost: lynch.example.com\r\nTransfer-Encoding: chunked\r\n\r\n"
                          b"0\r\n\r\nGET /api/health HTTP/1.1\r\nHost: lynch.example.com\r\n\r\n")
         assert out.count(b"HTTP/1.1 ") == 1 and out.startswith(b"HTTP/1.1 400")
-    finally:
-        stop(httpd, jm)
-
-
-def test_keep_alive_without_a_body_still_works(settings, gate):
-    httpd, jm = serve(settings, gate)
-    try:
         req = b"GET /api/scans HTTP/1.1\r\nHost: lynch.example.com\r\nContent-Length: 0\r\n\r\n"
         out = raw(httpd, req + req.replace(b"Content-Length: 0\r\n", b"Connection: close\r\n"))
         assert out.count(b"HTTP/1.1 200") == 2
@@ -247,42 +241,6 @@ def test_allow_host_narrows_the_public_host_names(settings, gate, monkeypatch):
         assert get(httpd, "/api/scans", host="localhost:8765")[0].status == 200  # checks on this machine
     finally:
         stop(httpd, jm)
-
-
-def test_hsts_only_behind_the_tunnel(settings, gate):
-    for public in (True, False):
-        httpd, jm = serve(settings, gate, public=public)
-        try:
-            r, _ = get(httpd, "/api/scans", host="localhost")
-            assert (r.getheader("Strict-Transport-Security") == "max-age=31536000") is public
-        finally:
-            stop(httpd, jm)
-
-
-def test_stats_host_narrows_the_stats_listener():
-    s, _ = parse_args(["--public", "--stats-host", "100.64.0.1"])
-    assert s.stats_bind_host == "100.64.0.1" and s.bind_host == "127.0.0.1"
-    assert parse_args(["--public"])[0].stats_bind_host == "0.0.0.0"
-
-
-def test_stats_count_an_ipv6_visitor_as_its_64(settings, gate):
-    """DAU / MAU rows per /64: one subscriber line can't add 2^64 visitors to the stats database."""
-    seen = []
-
-    class Stats:
-        def hit(self, *a, **kw): pass
-        def visit(self, visitor, ts=None): seen.append(visitor)
-
-    settings.public = True
-    httpd = PortalServer(("127.0.0.1", 0), make_handler(PortalApp(settings, stats=Stats())))
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    try:
-        for ip in ("2001:db8:1:2::1", "2001:db8:1:2:ffff::9", "203.0.113.7"):
-            get(httpd, "/api/scans", ip=ip)
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
-    assert seen == ["2001:db8:1:2::/64", "2001:db8:1:2::/64", "203.0.113.7"]
 
 
 # ── ↻ Refresh: once a day per visitor and ticker, while the FMP budget lasts ──

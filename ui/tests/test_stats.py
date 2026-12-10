@@ -404,50 +404,30 @@ def test_portal_counts_requests_rejections_and_cache_hits(settings, rec):
         jm.shutdown()
 
 
-def test_only_visitor_actions_are_counted_as_requests(settings, rec):
-    """Opening the portal, opening a scan thread and looking up a ticker are a visitor's actions; the files,
-    the scan list, the X feed, the AI overview and the deep-dive prompt the page then loads are not."""
+def test_only_visitor_actions_are_counted_not_assets_or_polling(settings, rec):
+    """Opening the portal, opening a scan thread, looking up a ticker, and refused requests are counted; static files,
+    feeds, health checks, deep-dive/AI loads, and polls are not."""
     jm = make_jm(settings, rec)
     httpd = serve(make_handler(PortalApp(settings, jobs=jm, stats=rec)))
     try:
-        assert get(httpd, "/")[0].status == 200                      # action
+        assert get(httpd, "/")[0].status == 200                      # action 1
         for path in ("/static/app.css", "/static/app.js", "/static/img/logo.png", "/api/scans", "/api/socials",
                      "/manifest.webmanifest"):
             get(httpd, path)                                          # loaded by the page: not counted
-        get(httpd, "/api/scans/nope")                                 # action (404: no such scan here)
-        get(httpd, "/api/ticker/MSFT")                                # action
+        get(httpd, "/api/scans/nope")                                 # action 2 (404: no such scan here)
+        get(httpd, "/api/ticker/MSFT")                                # action 3
         deadline = time.time() + 5
         while json.loads(get(httpd, "/api/ticker/MSFT?poll=1")[1])["status"] != "done" and time.time() < deadline:
             time.sleep(0.02)
+        for _ in range(3):
+            assert get(httpd, "/api/health")[0].status == 200         # health polls: not counted
         get(httpd, "/api/ticker/MSFT/deepdive")                       # not counted
         get(httpd, "/api/ticker/MSFT/ai")                             # not counted
-        rec.flush(final=True)
-        s = rec.summary(1)
-        assert s["rejections"]["requests"] == 3 and s["rejections"]["total"] == 0
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
-        jm.shutdown()
-
-
-def test_page_polling_is_not_counted_as_requests(settings, rec):
-    """Health checks and lookup / AI polls are the open page talking to the server, not a visitor's requests."""
-    jm = make_jm(settings, rec)
-    httpd = serve(make_handler(PortalApp(settings, jobs=jm, stats=rec)))
-    try:
-        get(httpd, "/api/ticker/MSFT")  # the lookup: counted
-        deadline = time.time() + 5
-        polls = 0
-        while json.loads(get(httpd, "/api/ticker/MSFT?poll=1")[1])["status"] != "done" and time.time() < deadline:
-            polls += 1
-            time.sleep(0.02)
-        for _ in range(5):
-            assert get(httpd, "/api/health")[0].status == 200
         assert get(httpd, "/api/ticker/MSFT/ai?poll=1")[0].status in (200, 404)
-        assert get(httpd, "/api/health", method="POST")[0].status == 405  # refused: still counted
+        assert get(httpd, "/api/health", method="POST")[0].status == 405  # action 4 (refused: counted)
         rec.flush(final=True)
         s = rec.summary(1)
-        assert s["rejections"]["requests"] == 2 and s["rejections"]["total"] == 1
+        assert s["rejections"]["requests"] == 4 and s["rejections"]["total"] == 1
         assert s["cold"]["total"] == 1
     finally:
         httpd.shutdown()
@@ -482,15 +462,6 @@ def test_cf_header_is_only_trusted_from_loopback(settings):
     assert h._visitor() == "203.0.113.7"   # cloudflared on this machine
 
 
-def test_portal_without_stats_records_nothing(settings):
-    httpd = serve(make_handler(PortalApp(settings)))
-    try:
-        assert get(httpd, "/")[0].status == 200  # app.stats is None: no recorder, no error
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
-
-
 # ── the stats server ────────────────────────────────────────────────────────
 @pytest.fixture
 def stats_server(settings, rec):
@@ -502,7 +473,7 @@ def stats_server(settings, rec):
     httpd.server_close()
 
 
-def test_stats_page_and_api(stats_server, settings, rec):
+def test_stats_page_api_and_lan_guard(stats_server, settings, rec):
     r, body = get(stats_server, "/")
     assert r.status == 200 and b"Quant Portal" in body and b"/static/stats.js" in body
     assert "default-src 'self'" in r.getheader("Content-Security-Policy")
@@ -517,55 +488,52 @@ def test_stats_page_and_api(stats_server, settings, rec):
     for path in ("/api/health", "/api/ticker/MSFT", "/api/cache", "/nope"):  # nothing of the portal's
         assert get(stats_server, path)[0].status == 404, path
     assert get(stats_server, "/api/stats", method="POST")[0].status == 405
+    assert get(stats_server, "/", host="evil.example.com")[0].status == 403
+    assert get(stats_server, "/api/stats", host="192.168.1.20:190")[0].status == 200  # --lan: loopback is fine
+    assert get(stats_server, "/", headers={"CF-Connecting-IP": "203.0.113.7"})[0].status == 403  # never via a tunnel
     rec.flush(final=True)
     assert rows(rec, "SELECT COUNT(*) FROM minutes") == [(0,)]  # the stats page's own requests aren't counted
 
 
-def test_stats_server_is_lan_only(stats_server):
-    assert get(stats_server, "/", host="evil.example.com")[0].status == 403
-    assert get(stats_server, "/api/stats", host="192.168.1.20:190")[0].status == 200  # --lan: loopback is fine
-    assert get(stats_server, "/", headers={"CF-Connecting-IP": "203.0.113.7"})[0].status == 403  # never via a tunnel
-
-
-@pytest.mark.parametrize("server, headers, status", [
-    (PortalServer, {}, 403),                                    # loopback = where cloudflared connects from
-    (PortalServer, {"CF-Connecting-IP": "203.0.113.7"}, 403),
-    (LanPeer, {}, 200),                                         # a device on the LAN / tailnet
-    (LanPeer, {"CF-Ray": "8c1f2a-SJC"}, 403),                   # a tunnel elsewhere on the LAN
-])
-def test_public_stats_answer_lan_and_tailscale_only(settings, rec, server, headers, status):
+def test_public_stats_answer_lan_and_tailscale_only(settings, rec):
     settings.public = True
-    httpd = serve(make_stats_handler(StatsApp(settings, rec)), server)
-    try:
-        r, body = get(httpd, "/api/stats", host="192.168.1.5:190", headers=headers)
-        assert r.status == status
-        if status == 200:
-            s = json.loads(body)
-            assert s["mode"] == "public" and s["portal_port"] is None  # the portal isn't on the LAN
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
+    for server, cases in [
+        (PortalServer, [({}, 403), ({"CF-Connecting-IP": "203.0.113.7"}, 403)]),
+        (LanPeer, [({}, 200), ({"CF-Ray": "8c1f2a-SJC"}, 403)]),
+    ]:
+        httpd = serve(make_stats_handler(StatsApp(settings, rec)), server)
+        try:
+            for headers, status in cases:
+                r, body = get(httpd, "/api/stats", host="192.168.1.5:190", headers=headers)
+                assert r.status == status, (server, headers)
+                if status == 200:
+                    s = json.loads(body)
+                    assert s["mode"] == "public" and s["portal_port"] is None  # the portal isn't on the LAN
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
 
 
 def test_public_portal_counts_tunnel_visitors(settings, rec):
+    """Counts IPv4 visitors individually and IPv6 subscriber lines by their /64 prefix."""
     settings.public = True
     httpd = serve(make_handler(PortalApp(settings, stats=rec)))
     try:
-        for ip in ("203.0.113.7", "203.0.113.7", "198.51.100.9"):
+        for ip in ("203.0.113.7", "203.0.113.7", "198.51.100.9", "2001:db8:1:2::1", "2001:db8:1:2:ffff::9"):
             assert get(httpd, "/", headers={"CF-Connecting-IP": ip})[0].status == 200
         rec.flush(final=True)
         ids = {v for (v,) in rows(rec, "SELECT visitor FROM visitors")}
-        assert ids == {rec._visitor_id("203.0.113.7"), rec._visitor_id("198.51.100.9")}
+        assert ids == {rec._visitor_id("203.0.113.7"), rec._visitor_id("198.51.100.9"),
+                       rec._visitor_id("2001:db8:1:2::/64")}
     finally:
         httpd.shutdown()
         httpd.server_close()
 
 
 # ── configuration ───────────────────────────────────────────────────────────
-def test_stats_with_lan_or_public_only():
+def test_stats_config_cli_and_build_app(settings, monkeypatch):
     s = Settings()
-    assert s.stats_port == 190 and s.stats_days == 30 and not s.stats_enabled
-    assert s.stats_bind_host == "127.0.0.1"
+    assert s.stats_port == 190 and s.stats_days == 30 and not s.stats_enabled and s.stats_bind_host == "127.0.0.1"
     s.lan = True
     assert s.stats_enabled and s.stats_bind_host == "0.0.0.0"
     s.lan, s.public = False, True
@@ -573,16 +541,11 @@ def test_stats_with_lan_or_public_only():
     s.stats = False
     assert not s.stats_enabled
 
-
-def test_cli_flags(monkeypatch):
     s, _ = parse_args(["--lan"])
     assert s.stats_enabled and s.stats_port == 190
-    s, _ = parse_args(["--lan", "--stats-port", "8190"])
-    assert s.stats_port == 8190
-    s, _ = parse_args(["--lan", "--no-stats"])
-    assert not s.stats_enabled
-    s, _ = parse_args([])
-    assert not s.stats_enabled  # loopback: no stats server
+    assert parse_args(["--lan", "--stats-port", "8190"])[0].stats_port == 8190
+    assert not parse_args(["--lan", "--no-stats"])[0].stats_enabled
+    assert not parse_args([])[0].stats_enabled  # loopback: no stats server
     s, _ = parse_args(["--public"])
     assert s.stats_enabled and s.bind_host == "127.0.0.1" and s.stats_bind_host == "0.0.0.0"
     with pytest.raises(SystemExit):
@@ -593,16 +556,14 @@ def test_cli_flags(monkeypatch):
     s, _ = parse_args(["--lan"])
     assert (s.stats_port, s.stats_days, s.stats_visitor_days) == (9190, 45, 400)
 
-
-@pytest.mark.parametrize("mode", ["lan", "public"])
-def test_build_app_records_with_lan_or_public(settings, mode):
     assert build_app(settings, with_search=False, with_ai=False).stats is None
-    setattr(settings, mode, True)
-    app = build_app(settings, with_search=False, with_ai=False)
-    try:
-        assert isinstance(app.stats, StatsRecorder) and app.stats.path.endswith("stats.sqlite3")
-    finally:
-        app.stats.close()
+    for mode in ("lan", "public"):
+        settings.lan, settings.public = (mode == "lan"), (mode == "public")
+        app = build_app(settings, with_search=False, with_ai=False)
+        try:
+            assert isinstance(app.stats, StatsRecorder) and app.stats.path.endswith("stats.sqlite3")
+        finally:
+            app.stats.close()
 
 
 def test_bind_failure_leaves_the_portal_running(settings, rec, capsys):

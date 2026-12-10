@@ -22,7 +22,7 @@ REPLIES = {  # path → (Content-Encoding, body)
 }
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def server():
     """Loopback server answering GET /<path> with REPLIES[path]; records each request's Accept-Encoding."""
     seen = []
@@ -66,12 +66,12 @@ def test_browser_session_refuses_br_without_decoding_it(server):
     assert seen[-1] == "gzip, deflate"
 
 
-@pytest.mark.parametrize("path", ["/gzip", "/deflate", "/rawdeflate", "/plain"])
-def test_browser_session_decodes_gzip_and_deflate_in_python(server, path):
+def test_browser_session_decodes_gzip_and_deflate_in_python(server):
     url, _ = server
     with browser_session() as s:
-        r = s.get(url + path, timeout=5)
-    assert r.content == BODY and r.json() == {"ok": 1}
+        for path in ("/gzip", "/deflate", "/rawdeflate", "/plain"):
+            r = s.get(url + path, timeout=5)
+            assert r.content == BODY and r.json() == {"ok": 1}, path
 
 
 def test_every_portal_session_is_a_browser_session():

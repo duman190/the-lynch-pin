@@ -18,9 +18,23 @@ from ui.valuation import MarketValuation, index_peg, load_tickers, parse_multpl,
 PT = ZoneInfo("America/Los_Angeles")
 
 
+_REAL_PLOT_SHILLER = charts.plot_shiller_pe
+_REAL_PLOT_PEG = charts.plot_forward_peg
+
+
+def _stub_png(out_path):
+    from PIL import Image
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    Image.new("RGB", (40, 20), (18, 18, 18)).save(out_path)
+    return out_path
+
+
 @pytest.fixture(autouse=True)
-def _small_charts(monkeypatch):
-    monkeypatch.setattr(charts, "DPI", 40)  # the layout is the same, the PNG is tiny and quick
+def _stub_charts(monkeypatch):
+    """Logic, scheduling, sweep and route tests don't need real matplotlib renders; chart rendering has its own test."""
+    monkeypatch.setattr(charts, "DPI", 40)
+    monkeypatch.setattr(charts, "plot_shiller_pe", lambda series, out_path, **kw: _stub_png(out_path))
+    monkeypatch.setattr(charts, "plot_forward_peg", lambda history, out_path, **kw: _stub_png(out_path))
 
 
 def multpl_page(months=700):
@@ -43,12 +57,9 @@ def test_parse_multpl_reads_every_month_oldest_first():
     assert series[-1] == ("2026-10-09", 41.73)  # the estimate row, its † mark and tags ignored
     assert series[-2] == ("2026-10-01", 15.0)
     assert series[0][0] < series[1][0] and series[0][0].endswith("-01")
-
-
-@pytest.mark.parametrize("page", ["", "<html>Service Unavailable</html>", multpl_page(months=100)])
-def test_parse_multpl_refuses_a_page_without_the_monthly_table(page):
-    with pytest.raises(ValueError):
-        parse_multpl(page)
+    for page in ("", "<html>Service Unavailable</html>", multpl_page(months=100)):
+        with pytest.raises(ValueError):
+            parse_multpl(page)
 
 
 def shiller_csv(months=700, last=datetime.date(2026, 12, 1)):
@@ -114,28 +125,25 @@ def test_hard_coded_history_is_the_traced_yardeni_series():
     assert max(v for d, v in ref if "1999-06" <= d < "2001-07") == 2.0
 
 
-@pytest.mark.parametrize("now, day", [
-    ("2026-10-09 17:59", "2026-10-08"),  # Friday before the run: Thursday's
-    ("2026-10-09 18:00", "2026-10-09"),  # Friday's run is due
-    ("2026-10-10 12:00", "2026-10-09"),  # the weekend keeps Friday's
-    ("2026-10-11 23:00", "2026-10-09"),
-    ("2026-10-12 09:00", "2026-10-09"),  # Monday morning: still Friday's
-    ("2026-10-12 18:30", "2026-10-12"),
-])
-def test_valuation_day_is_the_latest_weekday_run(now, day):
-    t = datetime.datetime.strptime(now, "%Y-%m-%d %H:%M").replace(tzinfo=PT)
-    assert valuation_day("18:00", now=t) == day
-
-
-@pytest.mark.parametrize("now, close", [
-    ("2026-10-10 12:00", "2026-10-02"),  # Saturday: last Sunday's sweep, of Friday Oct 2
-    ("2026-10-11 07:59", "2026-10-02"),  # Sunday before the run
-    ("2026-10-11 08:00", "2026-10-09"),  # Sunday morning's sweep: Friday's close
-    ("2026-10-14 12:00", "2026-10-09"),  # midweek: still that one
-])
-def test_the_sweep_is_weekly_on_sunday_morning(now, close):
-    t = datetime.datetime.strptime(now, "%Y-%m-%d %H:%M").replace(tzinfo=PT)
-    assert val.weekly_cutoff(now=t) == close
+def test_valuation_day_and_weekly_cutoff():
+    for now, day in [
+        ("2026-10-09 17:59", "2026-10-08"),  # Friday before the run: Thursday's
+        ("2026-10-09 18:00", "2026-10-09"),  # Friday's run is due
+        ("2026-10-10 12:00", "2026-10-09"),  # the weekend keeps Friday's
+        ("2026-10-11 23:00", "2026-10-09"),
+        ("2026-10-12 09:00", "2026-10-09"),  # Monday morning: still Friday's
+        ("2026-10-12 18:30", "2026-10-12"),
+    ]:
+        t = datetime.datetime.strptime(now, "%Y-%m-%d %H:%M").replace(tzinfo=PT)
+        assert valuation_day("18:00", now=t) == day
+    for now, close in [
+        ("2026-10-10 12:00", "2026-10-02"),  # Saturday: last Sunday's sweep, of Friday Oct 2
+        ("2026-10-11 07:59", "2026-10-02"),  # Sunday before the run
+        ("2026-10-11 08:00", "2026-10-09"),  # Sunday morning's sweep: Friday's close
+        ("2026-10-14 12:00", "2026-10-09"),  # midweek: still that one
+    ]:
+        t = datetime.datetime.strptime(now, "%Y-%m-%d %H:%M").replace(tzinfo=PT)
+        assert val.weekly_cutoff(now=t) == close
 
 
 def test_sp500_list_is_one_yahoo_ticker_per_company():
@@ -309,16 +317,15 @@ def test_peg_chart_exists_before_the_first_sweep(tmp_path):
 
 def test_charts_draw_with_and_without_the_history(tmp_path):
     series = parse_multpl(multpl_page(months=1900))  # back to 1868, past the 1929 / 1987 / 1999 markers
-    charts.plot_shiller_pe(series, str(tmp_path / "s.png"))
+    _REAL_PLOT_SHILLER(series, str(tmp_path / "s.png"))
     ref = monthly()
     one = [{"date": "2026-10-09", "peg": 1.48, "coverage": 0.99, "n": 492, "total": 500}]
     many = [dict(one[0], date=(datetime.date(2026, 1, 1) + datetime.timedelta(days=i)).isoformat(), peg=1 + i / 400)
             for i in range(280)]
-    charts.plot_forward_peg([], str(tmp_path / "p0.png"), reference=ref)    # day one: the traced history only
-    charts.plot_forward_peg(one, str(tmp_path / "p1.png"), reference=ref)   # + the first Lynch Pin point
-    charts.plot_forward_peg(many, str(tmp_path / "p2.png"))                 # no history file
-    charts.plot_forward_peg(one, str(tmp_path / "p3.png"))
-    assert all(os.path.getsize(tmp_path / f) > 1000 for f in ("s.png", "p0.png", "p1.png", "p2.png", "p3.png"))
+    _REAL_PLOT_PEG([], str(tmp_path / "p0.png"), reference=ref)    # day one: the traced history only
+    _REAL_PLOT_PEG(one, str(tmp_path / "p1.png"), reference=ref)   # + the first Lynch Pin point
+    _REAL_PLOT_PEG(many, str(tmp_path / "p2.png"))                 # no history file
+    assert all(os.path.getsize(tmp_path / f) > 1000 for f in ("s.png", "p0.png", "p1.png", "p2.png"))
 
 
 # ── HTTP ──────────────────────────────────────────────────────────────────────

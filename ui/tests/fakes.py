@@ -98,7 +98,7 @@ class ThrottledEngine(FakeEngine):
 
 def _edge_by_symbol(sym, idx, days):
     if sym.startswith("SLOW"):
-        time.sleep(1.0)
+        time.sleep(0.35)
     elif sym.startswith("HANG"):
         time.sleep(120)
     elif sym.startswith("CRASH"):

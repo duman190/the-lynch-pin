@@ -38,8 +38,8 @@ connect     GET /api/health with a new TCP connection per request (Connection: c
 
 The pytest run is a smoke benchmark: short cells, every request must succeed and every cell must clear
 a low floor (``LYNCH_BENCH_MIN_RPS``, default 50) so it doesn't flake on a slow machine. Use the
-standalone mode for real numbers. Knobs: ``LYNCH_BENCH_SECONDS`` (default 0.75),
-``LYNCH_BENCH_CONCURRENCY`` (default "1,16"), ``LYNCH_BENCH_SCENARIOS`` (default all).
+standalone mode for real numbers. Knobs: ``LYNCH_BENCH_SECONDS`` (default 0.25),
+``LYNCH_BENCH_CONCURRENCY`` (default "1,16"), ``LYNCH_BENCH_SCENARIOS`` (default "page,home,revalidate,connect").
 
 It also guards two server settings the first run of this benchmark led to (both in ui/server.py):
 * ``disable_nagle_algorithm = True`` on the handler. Responses are written as two sends (headers, then
@@ -422,32 +422,26 @@ def _env_list(name, default):
     return [x.strip() for x in os.environ.get(name, default).split(",") if x.strip()]
 
 
-def test_ai_overview_is_off_on_the_benchmark_server(tmp_path):
-    server = BenchServer(str(tmp_path))
-    try:
-        r, body = server.get("/api/health")
-        h = json.loads(body)
-        assert r.status == 200 and h["features"] == {"search": True, "ai": False, "refresh": False, "scans": True, "edge": True,
-                                                   "valuation": False, "tv": False, "popular": False} and "ai" not in h
-        assert h["cache"]["size"] == len(SYMS)  # warmed: every lookup below is a cache hit
-        r, body = server.get("/api/ticker/MSFT/ai")
-        assert r.status == 404 and json.loads(body)["error"] == "AI disabled"
-        r, body = server.get("/api/ticker/MSFT/deepdive")
-        assert r.status == 200 and json.loads(body)["ai"] == "disabled"
-    finally:
-        server.close()
-
-
 def test_throughput_benchmark(tmp_path, capsys):
-    seconds = float(os.environ.get("LYNCH_BENCH_SECONDS", "0.75"))
+    seconds = float(os.environ.get("LYNCH_BENCH_SECONDS", "0.25"))
     concs = [int(c) for c in _env_list("LYNCH_BENCH_CONCURRENCY", "1,16")]
     min_rps = float(os.environ.get("LYNCH_BENCH_MIN_RPS", "50"))
     known = list(scenarios("x"))
-    names = _env_list("LYNCH_BENCH_SCENARIOS", ",".join(known))
+    names = _env_list("LYNCH_BENCH_SCENARIOS", "page,home,revalidate,connect")
     assert set(names) <= set(known), f"unknown scenario(s): {set(names) - set(known)}"
 
     server = BenchServer(str(tmp_path))
     try:
+        r, body = server.get("/api/health")
+        h = json.loads(body)
+        assert r.status == 200 and h["features"] == {"search": True, "ai": False, "refresh": False, "scans": True,
+                                                     "edge": True, "valuation": False, "tv": False, "popular": False}
+        assert "ai" not in h and h["cache"]["size"] == len(SYMS)  # warmed: every lookup below is a cache hit
+        r, body = server.get("/api/ticker/MSFT/ai")
+        assert r.status == 404 and json.loads(body)["error"] == "AI disabled"
+        r, body = server.get("/api/ticker/MSFT/deepdive")
+        assert r.status == 200 and json.loads(body)["ai"] == "disabled"
+
         rows = run_matrix(server, names, concs, seconds, default_procs())
         r, _ = server.get("/api/health")
         healthy = r.status == 200

@@ -104,8 +104,9 @@ def make_handler(state):
                 if state.get("limit"):
                     pieces = pieces[:state["limit"]]
                 for key, tok in pieces:
-                    if delay:
-                        time.sleep(delay)
+                    cur_delay = float(state.get("delay", 0))
+                    if cur_delay:
+                        time.sleep(cur_delay)
                     self._sse(dict(base, choices=[{"index": 0, "delta": {key: tok}, "finish_reason": None}]))
                     n += 1
                     state["sent_chunks"] = n

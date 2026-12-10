@@ -36,8 +36,8 @@ def server():
     return httpd, state, f"http://127.0.0.1:{httpd.server_address[1]}"
 
 
-@pytest.fixture
-def local():
+@pytest.fixture(scope="module")
+def _local_server():
     httpd, state, url = server()
     yield url, state
     httpd.shutdown()
@@ -45,12 +45,26 @@ def local():
 
 
 @pytest.fixture
-def remote():
+def local(_local_server):
+    url, state = _local_server
+    state.clear()
+    return url, state
+
+
+@pytest.fixture(scope="module")
+def _remote_server():
     """A fake standing in for Gemini's OpenAI-compatible endpoint (GeminiClient posts to <base>/chat/completions)."""
     httpd, state, url = server()
     yield url + "/v1", state
     httpd.shutdown()
     httpd.server_close()
+
+
+@pytest.fixture
+def remote(_remote_server):
+    url, state = _remote_server
+    state.clear()
+    return url, state
 
 
 @pytest.fixture
@@ -100,15 +114,13 @@ def test_the_precache_goes_to_its_own_model_outside_the_minute(tmp_path):
     assert q.status()["local_last_min"] == 2                    # the cache route took none of the local minute
 
 
-def test_a_slow_local_model_never_builds_more_than_its_share_of_backlog(tmp_path):
-    q = InferenceQueue(3, GeminiBudget(str(tmp_path / "g.sqlite3"), rpm=15), clock=Clock(0.0))
+def test_local_backlog_and_offline_fallback(tmp_path):
+    q = InferenceQueue(3, GeminiBudget(str(tmp_path / "g1.sqlite3"), rpm=15), clock=Clock(0.0))
     assert q.admit("A", local_ok=True, local_pending=3)[0] == "gemini"  # its minute isn't full, its queue is
 
-
-def test_offline_local_model_sends_its_share_to_gemini_and_without_gemini_pauses(tmp_path):
-    q = InferenceQueue(4, GeminiBudget(str(tmp_path / "g.sqlite3"), rpm=1), clock=Clock(0.0))
-    assert q.admit("A", local_ok=False, local_pending=0)[0] == "gemini"
-    assert q.admit("B", local_ok=False, local_pending=0)[0] is None
+    q2 = InferenceQueue(4, GeminiBudget(str(tmp_path / "g2.sqlite3"), rpm=1), clock=Clock(0.0))
+    assert q2.admit("A", local_ok=False, local_pending=0)[0] == "gemini"
+    assert q2.admit("B", local_ok=False, local_pending=0)[0] is None
     alone = InferenceQueue(4, None, clock=Clock(0.0))
     assert alone.admit("A", local_ok=False, local_pending=0) == (None, 60) and alone.high == 4
 
@@ -192,15 +204,14 @@ def test_gemini_overloaded_or_rate_limited_is_unavailable(settings, remote, tmp_
     assert c.budget.status()["today"] >= c.budget.rpd
 
 
-def test_gemini_needs_a_key_and_can_be_switched_off(settings):
+def test_gemini_config_keys_and_cli(settings, monkeypatch, capsys):
     assert GeminiClient.from_settings(settings) is None  # conftest clears GEMINI_API_KEY
     g = GeminiClient.from_settings(settings, api_key="k")
     assert g is not None and g.budget.rpm == 15 and g.budget.rpd == 975
     settings.gemini = False
     assert GeminiClient.from_settings(settings, api_key="k") is None
+    settings.gemini = True
 
-
-def test_gemini_key_is_stripped_and_a_broken_one_turns_gemini_off(settings, monkeypatch, capsys):
     monkeypatch.setenv("GEMINI_API_KEY", "  AIza-test_key.1\r\n")  # a CRLF-saved .env, a pasted newline
     assert GeminiClient.from_settings(settings).http.headers["Authorization"] == "Bearer AIza-test_key.1"
     for bad in ("AIza\rtest", "AIza\ntest", "AIza test", "AIza\x1btest", "ключ"):
@@ -208,8 +219,6 @@ def test_gemini_key_is_stripped_and_a_broken_one_turns_gemini_off(settings, monk
     err = capsys.readouterr().err
     assert "Gemini offload is off" in err and "AIza" not in err  # the warning never prints the key
 
-
-def test_cli_sets_the_watermarks():
     s, _ = parse_args(["--llm-rpm", "12", "--gemini-rpm", "10", "--gemini-rpd", "500", "--gemini-model", "m"])
     assert (s.llm_rpm, s.gemini_rpm, s.gemini_rpd, s.gemini_model, s.gemini) == (12, 10, 500, "m", True)
     assert parse_args(["--no-gemini"])[0].gemini is False
@@ -227,10 +236,10 @@ def more_tickers(monkeypatch):
         monkeypatch.setitem(fakes.FakeEngine.rows, sym, dict(fakes.MSFT_ROW, Ticker=sym))
 
 
-def make(settings, gemini=None, rec=None, llm=None):
+def make(settings, gemini=None, rec=None, llm=None, tickers=("MSFT",)):
     jm = JobManager(settings, analyzer=TickerAnalyzer(settings, backends=fakes.backends()), store=DayStore(),
                     llm=llm or L.LocalLLMClient(settings), gemini=gemini, stats=rec)
-    for sym in TICKERS:
+    for sym in tickers:
         if sym in fakes.FakeEngine.rows:
             wait(lambda: jm.request(sym, poll=bool(jm.lookup(sym))), lambda s: s["status"] == "done")
     return jm
@@ -239,7 +248,7 @@ def make(settings, gemini=None, rec=None, llm=None):
 def test_job_manager_routes_by_watermark(settings, local, remote, tmp_path, more_tickers):
     settings.llm_rpm = 1
     rec = StatsRecorder(str(tmp_path / "stats.sqlite3"), start=False)
-    jm = make(settings, gemini_client(settings, remote, tmp_path, rpm=1), rec)
+    jm = make(settings, gemini_client(settings, remote, tmp_path, rpm=1), rec, tickers=("MSFT", "AAPL", "NVDA"))
     try:
         assert jm.request_ai("MSFT")["backend"] == "local"
         assert jm.request_ai("AAPL")["backend"] == "gemini"
@@ -336,7 +345,7 @@ def test_offline_local_model_hands_everything_to_gemini(settings, remote, tmp_pa
         jm.shutdown()
 
 
-def test_one_overview_per_ticker(settings, local, more_tickers):
+def test_one_overview_per_ticker(settings, local):
     local[1]["delay"] = 0.01
     jm = make(settings)
     try:
@@ -348,6 +357,7 @@ def test_one_overview_per_ticker(settings, local, more_tickers):
         for t in threads:
             t.join()
         assert len(snaps) == 8 and len(jm._ai_inflight) <= 1  # every visitor joined the one generation
+        local[1]["delay"] = 0  # release remaining chunks immediately
         wait(lambda: jm.request_ai("MSFT"), lambda s: s["status"] == "done")
         chats = [r for p, r in local[1]["requests"][n0:] if r.get("max_tokens", 0) > 1]  # leave the 1-token prime out
         assert len(chats) == 1
@@ -412,7 +422,7 @@ def test_a_refused_precache_is_not_counted_as_a_quick_overview(settings, tmp_pat
         def status(self, **kw):
             return {"available": False, "reason": "LM Studio is not running"}
     rec = StatsRecorder(str(tmp_path / "stats.sqlite3"), start=False)
-    jm = make(settings, rec=rec, llm=Down([]))
+    jm = make(settings, rec=rec, llm=Down([]), tickers=("MSFT", "AAPL"))
     try:
         assert jm.warm("MSFT", timeout=10) == ("cached", "offline")
         assert jm.request_ai("AAPL")["reason"] == "offline"   # a visitor: the page shows the Quick overview
@@ -426,7 +436,7 @@ def test_a_refused_precache_is_not_counted_as_a_quick_overview(settings, tmp_pat
 
 def test_paused_ai_is_a_normal_answer_and_health_shows_the_queue(settings, remote, tmp_path, more_tickers):
     settings.llm_rpm, settings.gemini_rpm = 0, 1
-    jm = make(settings, gemini_client(settings, remote, tmp_path, rpm=1))
+    jm = make(settings, gemini_client(settings, remote, tmp_path, rpm=1), tickers=("MSFT", "AAPL"))
     httpd = PortalServer(("127.0.0.1", 0), make_handler(PortalApp(settings, jobs=jm, llm=jm.llm)))
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
 

@@ -16,10 +16,10 @@ from ui.server import TICKER_RE, PortalApp, PortalServer, make_handler
 from ui.tests import fakes
 
 
-@pytest.fixture
-def portal(tmp_path):
+@pytest.fixture(scope="module")
+def portal(tmp_path_factory):
     s = Settings()
-    s.cache_dir = str(tmp_path / "cache")
+    s.cache_dir = str(tmp_path_factory.mktemp("cards") / "cache")
     jm = JobManager(s, analyzer=TickerAnalyzer(s, backends=fakes.backends()), store=DayStore(), deadline=30)
     httpd = PortalServer(("127.0.0.1", 0), make_handler(PortalApp(s, jobs=jm)))
     threading.Thread(target=httpd.serve_forever, daemon=True).start()

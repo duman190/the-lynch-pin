@@ -135,17 +135,28 @@ def poll_until(jm, sym, pred, timeout=10):
     raise AssertionError(f"{sym}: condition never met, last {snap}")
 
 
-def test_throttled_lookup_waits_and_retries_instead_of_failing(settings):
+def test_throttled_lookup_waits_doubles_pause_and_retries(settings):
     fakes.ThrottledEngine.budget = 2  # Yahoo throttles the first two attempts
     store = DayStore()
     jm = make_jm(settings, store)
+    seen = []
     try:
         jm.request("ORCL")
         waiting = poll_until(jm, "ORCL", lambda s: s["status"] == "queued" and s.get("note"))
         assert "rate-limiting" in waiting["note"] and waiting["retry_after"] >= 0
         assert jm.cache_stats()["rate_limited"] is True
-        done = poll_until(jm, "ORCL", lambda s: s["status"] in ("done", "error"))
-        assert done["status"] == "done" and store.peek("ORCL") is not None
+        t0, done = time.time(), None
+        while time.time() - t0 < 10:
+            with jm._cv:
+                if jm._backoff and (not seen or seen[-1] != jm._backoff):
+                    seen.append(jm._backoff)
+            snap = jm.request("ORCL", poll=True)
+            if snap["status"] in ("done", "error"):
+                done = snap
+                break
+            time.sleep(0.01)
+        assert done and done["status"] == "done" and store.peek("ORCL") is not None
+        assert seen == [0.3, 0.6]
         st = jm.cache_stats()
         assert st["rate_limited"] is False and st["rate_limit_hits"] == 2 and st["rate_limit_retry_s"] == 0
     finally:
@@ -184,23 +195,4 @@ def test_one_probe_at_a_time_while_throttled(settings):
         assert jm.cache_stats()["rate_limited"] is False
     finally:
         gate.release.set()
-        jm.shutdown()
-
-
-def test_throttled_probe_doubles_the_pause(settings):
-    fakes.ThrottledEngine.budget = 2
-    jm = make_jm(settings, DayStore())
-    seen = []
-    try:
-        jm.request("ORCL")
-        t0 = time.time()
-        while time.time() - t0 < 10:
-            with jm._cv:
-                if jm._backoff and (not seen or seen[-1] != jm._backoff):
-                    seen.append(jm._backoff)
-            if jm.request("ORCL", poll=True)["status"] == "done":
-                break
-            time.sleep(0.01)
-        assert seen == [0.3, 0.6]
-    finally:
         jm.shutdown()

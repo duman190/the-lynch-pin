@@ -36,35 +36,27 @@ CASES = {
 }
 
 
-@pytest.mark.parametrize("kw", CASES.values(), ids=CASES.keys())
-def test_prefill_reproduces_the_engine_roi(kw):
-    proj = projection(**kw)
-    a = anchors(proj)
-    hist = {"shares": -1.5, "conversion": 0.8}
-    sc = dcf._scenarios(proj, a, hist)
-    for name in dcf.SCENARIOS:
-        r = dcf.project(a, sc[name])
-        assert r["ret_pe"] == pytest.approx(proj["roi"][name], abs=1e-9)
-        assert r["ret_fcf"] == pytest.approx(proj["roi"][name], abs=1e-9)  # P/FCF prefilled to agree
-    assert sc["base"]["eps_growth"] == pytest.approx((proj["eps_multiple"] ** 0.2 - 1) * 100)
-    assert sc["base"]["pe"] == pytest.approx(proj["pegs"]["base"] * proj["terminal_growth"])
+def test_prefill_reproduces_roi_and_reverse_engineers_bear_bull():
+    for label, kw in CASES.items():
+        proj = projection(**kw)
+        a = anchors(proj)
+        sc = dcf._scenarios(proj, a, {"shares": -1.5, "conversion": 0.8})
+        for name in dcf.SCENARIOS:
+            r = dcf.project(a, sc[name])
+            assert r["ret_pe"] == pytest.approx(proj["roi"][name], abs=1e-9), (label, name)
+            assert r["ret_fcf"] == pytest.approx(proj["roi"][name], abs=1e-9), (label, name)  # P/FCF prefilled to agree
+        assert sc["base"]["eps_growth"] == pytest.approx((proj["eps_multiple"] ** 0.2 - 1) * 100)
+        assert sc["base"]["pe"] == pytest.approx(proj["pegs"]["base"] * proj["terminal_growth"])
 
-
-@pytest.mark.parametrize("kw", CASES.values(), ids=CASES.keys())
-def test_bear_and_bull_growth_is_reverse_engineered_at_the_base_peg(kw):
-    proj = projection(**kw)
-    a = anchors(proj)
-    sc = dcf._scenarios(proj, a, {"shares": 0.0})
-    b = sc["base"]
-    for name in ("bear", "bull"):
-        s = sc[name]
-        # same PEG as the base case: the multiple scales with the growth
-        assert s["pe"] / s["eps_growth"] == pytest.approx(b["pe"] / b["eps_growth"])
-        # revenue follows at the base case's margin and share count
-        assert s["net_margin"] == pytest.approx(b["net_margin"])
-        assert s["shares"] == b["shares"] and s["fcf_margin"] == b["fcf_margin"]
-    assert sc["bear"]["eps_growth"] <= b["eps_growth"] <= sc["bull"]["eps_growth"]
-    assert sc["bear"]["rev_growth"] <= b["rev_growth"] <= sc["bull"]["rev_growth"]
+        sc0 = dcf._scenarios(proj, a, {"shares": 0.0})
+        b = sc0["base"]
+        for name in ("bear", "bull"):
+            s = sc0[name]
+            assert s["pe"] / s["eps_growth"] == pytest.approx(b["pe"] / b["eps_growth"])  # same PEG as base
+            assert s["net_margin"] == pytest.approx(b["net_margin"])
+            assert s["shares"] == b["shares"] and s["fcf_margin"] == b["fcf_margin"]
+        assert sc0["bear"]["eps_growth"] <= b["eps_growth"] <= sc0["bull"]["eps_growth"]
+        assert sc0["bear"]["rev_growth"] <= b["rev_growth"] <= sc0["bull"]["rev_growth"]
 
 
 def test_base_case_holds_the_ntm_margin_and_buybacks_lift_eps():
@@ -243,7 +235,7 @@ def settings(tmp_path):
     return s
 
 
-def test_pipeline_attaches_the_dcf_in_the_grades_stage(settings):
+def test_pipeline_attaches_dcf_and_survives_failure(settings):
     seen = []
 
     def fake_dcf(engine, data):
@@ -253,10 +245,8 @@ def test_pipeline_attaches_the_dcf_in_the_grades_stage(settings):
     r = TickerAnalyzer(settings, backends=fakes.backends(dcf=fake_dcf)).run("MSFT")
     assert r["status"] == "done" and r["dcf"] == {"v": 1} and seen == [("MSFT", True)]
 
-
-def test_pipeline_survives_a_failing_dcf(settings):
     def boom(engine, data):
         raise ValueError("bad statements")
 
-    r = TickerAnalyzer(settings, backends=fakes.backends(dcf=boom)).run("MSFT")
-    assert r["status"] == "done" and r["stages"]["grades"] == "done" and r["dcf"] is None
+    r2 = TickerAnalyzer(settings, backends=fakes.backends(dcf=boom)).run("MSFT")
+    assert r2["status"] == "done" and r2["stages"]["grades"] == "done" and r2["dcf"] is None

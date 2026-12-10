@@ -113,7 +113,9 @@ def test_the_list_is_cached_on_disk_and_refreshed_in_the_background(tmp_path):
         raise OSError("SEC unreachable")
     cold = names.NameIndex(str(tmp_path / "none"), fetch=broken)
     cold.ensure()
-    time.sleep(0.2)
+    t0 = time.time()
+    while cold._loading and time.time() - t0 < 2:
+        time.sleep(0.005)
     assert cold.size == 0  # no list: the box takes tickers as before
     assert cold.search("apple") == [{"ticker": "APPLE", "name": None, "match": "ticker"}]
     assert cold.search("coca cola") == []

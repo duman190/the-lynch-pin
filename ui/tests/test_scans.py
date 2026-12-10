@@ -192,7 +192,7 @@ def server(week, tmp_path):
     httpd.server_close()
 
 
-def test_scan_routes(server):
+def test_scan_routes_and_home_page(server):
     r, body = get(server, "/api/scans")
     assert r.status == 200
     scans = json.loads(body)["scans"]
@@ -207,14 +207,9 @@ def test_scan_routes(server):
     for path in ["/api/scans/nope", "/api/scans/..%2Fmags", "/scans/mags/scan.json", "/scans/mags/../qqq/qqq_benchmark.png",
                  "/scans/nope/AMZN_valuation.png", "/scans/mags/HD_valuation.png"]:
         assert get(server, path)[0].status == 404, path
-
-
-def test_page_has_latest_scans_and_home_button(server):
-    _, body = get(server, "/")
-    page = body.decode()
+    page = get(server, "/")[1].decode()
     assert 'id="scans"' in page and "Latest scans" in page and 'id="home-btn"' in page and 'id="thread"' in page
     assert page.index('id="search-section"') < page.index('id="scans"')  # under the ticker search
     r, body = get(server, "/static/scans.js")
     assert r.status == 200 and b"LynchScans" in body
-    r, body = get(server, "/api/health")
-    assert json.loads(body)["features"]["scans"] is True
+    assert json.loads(get(server, "/api/health")[1])["features"]["scans"] is True

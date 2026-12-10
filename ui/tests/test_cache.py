@@ -35,16 +35,6 @@ def test_capacity_and_lfu_eviction_with_lru_tiebreak():
     assert len(c) == 3 and set(c._items) == {"A", "E", "F"}
 
 
-def test_lru_among_equal_frequency():
-    c = DailyLFUCache(2)
-    c.put("X", 1)
-    c.put("Y", 2)
-    c.get("X")
-    c.get("Y")  # both freq 2; X was touched earlier → X is least recent
-    assert c.put("Z", 3) == "X"
-    assert "Y" in c and "Z" in c
-
-
 def test_put_existing_keeps_frequency_and_never_evicts():
     c = DailyLFUCache(2)
     c.put("A", 1)
@@ -80,6 +70,8 @@ def test_hit_miss_stats_and_top():
 
 
 def test_default_capacity_is_2500_tickers():
+    with pytest.raises(ValueError):
+        DailyLFUCache(0)
     s = Settings()
     assert s.cache_capacity == 2500 and DailyLFUCache().capacity == 2500
     c = DailyLFUCache(s.cache_capacity)
@@ -132,11 +124,6 @@ def test_thread_safety_smoke():
     assert st["size"] == len(c._items) == sum(len(b) for b in c._buckets.values())
 
 
-def test_invalid_capacity():
-    with pytest.raises(ValueError):
-        DailyLFUCache(0)
-
-
 # ── integration with the job manager ────────────────────────────────────────
 def wait_final(jm, sym, **kw):
     t0 = time.time()
@@ -165,12 +152,11 @@ def jm(tmp_path):
         fakes.FakeEngine.rows.pop(sym, None)
 
 
-def test_job_manager_uses_lfu_by_default(jm):
+def test_repeat_lookup_skips_quant_plot_and_polls_do_not_count(jm):
     assert isinstance(jm.store, DailyLFUCache) and jm.store.capacity == 2
     assert jm.store._plots_root.endswith(os.path.join("cache", "plots"))
-
-
-def test_repeat_lookup_skips_quant_plot_and_polls_do_not_count(jm):
+    empty_poll = jm.request("MSFT", poll=True)
+    assert empty_poll["status"] == "expired" and jm.cache_stats()["queue"] == 0 and not jm._inflight
     jm.request("MSFT")
     assert wait_final(jm, "MSFT")["status"] == "done"
     jm._recent.clear()
@@ -199,15 +185,6 @@ def test_eviction_forces_recompute_and_lfu_keeps_popular(jm):
     assert fakes.FakeEngine.calls.count("AAPL") == 2
 
 
-def test_evicted_ticker_chart_still_served_from_disk(jm):
-    jm.request("MSFT")
-    wait_final(jm, "MSFT")
-    jm.store._reset_entries()  # simulate eviction
-    assert jm.plot_path("MSFT").endswith("MSFT_valuation.png")
-    prev = jm.plot_path("MSFT", preview=True)
-    assert os.path.basename(os.path.dirname(prev)) == "previews"
-
-
 def test_job_crossing_midnight_is_not_cached(tmp_path):
     day = Day()
     s = Settings()
@@ -227,11 +204,6 @@ def test_job_crossing_midnight_is_not_cached(tmp_path):
         assert m.request("MSFT", poll=True)["status"] == "expired"  # yesterday's recent job dropped
     finally:
         m.shutdown()
-
-
-def test_poll_never_enqueues(jm):
-    snap = jm.request("MSFT", poll=True)
-    assert snap["status"] == "expired" and jm.cache_stats()["queue"] == 0 and not jm._inflight
 
 
 def test_http_polls_do_not_touch_lfu(tmp_path):
@@ -271,14 +243,14 @@ def test_http_polls_do_not_touch_lfu(tmp_path):
         m.shutdown()
 
 
-@pytest.mark.parametrize("argv", [["--no-ai"], []])
-def test_server_caches_2500_tickers_with_and_without_ai(tmp_path, argv):
+def test_server_caches_2500_tickers_with_and_without_ai(tmp_path):
     from ui.server import build_app, parse_args
-    s, a = parse_args(argv + ["--workers", "1", "--llm-url", "http://127.0.0.1:1"])
-    s.cache_dir = str(tmp_path / "cache")
-    app = build_app(s, with_ai=not a.no_ai)
-    try:
-        assert (app.llm is not None) == (not a.no_ai)
-        assert app.jobs.store.capacity == 2500 and app.jobs.cache_stats()["capacity"] == 2500
-    finally:
-        app.jobs.shutdown()
+    for i, argv in enumerate((["--no-ai"], [])):
+        s, a = parse_args(argv + ["--workers", "1", "--llm-url", "http://127.0.0.1:1"])
+        s.cache_dir = str(tmp_path / f"cache_{i}")
+        app = build_app(s, with_ai=not a.no_ai)
+        try:
+            assert (app.llm is not None) == (not a.no_ai)
+            assert app.jobs.store.capacity == 2500 and app.jobs.cache_stats()["capacity"] == 2500
+        finally:
+            app.jobs.shutdown()

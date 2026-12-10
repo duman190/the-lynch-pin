@@ -70,6 +70,10 @@ def test_refresh_stores_posts_and_images(tmp_path, env_file):
     again = SocialFeed(str(tmp_path / "cache"), env_file, fetch=FakeX(fail=True), download=fake_download)
     assert [p["text"] for p in again.snapshot()["x"]] == [p["text"] for p in snap["x"]]
     assert again.tick() is False  # today's read is on disk
+    # refreshing with new posts removes old images
+    x.posts = [post(3)]
+    feed.refresh()
+    assert sorted(f for f in os.listdir(tmp_path / "cache" / "socials") if f.endswith(".jpg")) == ["x_1003.jpg"]
 
 
 def test_read_day_rolls_over_at_9am_pacific():
@@ -90,17 +94,12 @@ def test_read_day_rolls_over_at_9am_pacific():
         SocialFeed("/tmp/x", "/tmp/y", tz="Mars/Olympus_Mons")
 
 
-def test_page_views_never_call_x(tmp_path, env_file):
+def test_one_x_read_per_day_and_page_views_never_call_x(tmp_path, env_file, monkeypatch):
     x = FakeX()
     feed = SocialFeed(str(tmp_path / "cache"), env_file, fetch=x, download=fake_download)
-    for _ in range(5):
+    for _ in range(3):
         assert feed.snapshot()["x"] == []
     assert x.calls == []
-
-
-def test_one_x_read_per_day(tmp_path, env_file, monkeypatch):
-    x = FakeX()
-    feed = SocialFeed(str(tmp_path / "cache"), env_file, fetch=x, download=fake_download)
     assert feed.tick() is True  # startup: no read yet today
     for _ in range(5):
         assert feed.tick() is False and len(feed.snapshot()["x"]) == 2
@@ -148,15 +147,6 @@ def test_x_text_is_unescaped(monkeypatch):
     monkeypatch.setitem(sys.modules, "tweepy", types.SimpleNamespace(Client=Client))
     _, posts = soc.fetch_x({k: "t" for k in soc.TOKEN_NAMES}, user_id="42")
     assert posts[0]["text"] == "R&D <3 > $AMD" and posts[0]["url"].endswith("/status/7")
-
-
-def test_old_images_are_removed(tmp_path, env_file):
-    x = FakeX()
-    feed = SocialFeed(str(tmp_path / "cache"), env_file, fetch=x, download=fake_download)
-    feed.refresh()
-    x.posts = [post(3)]
-    feed.refresh()
-    assert sorted(f for f in os.listdir(tmp_path / "cache" / "socials") if f.endswith(".jpg")) == ["x_1003.jpg"]
 
 
 def test_failed_read_keeps_last_posts_and_waits_an_hour(tmp_path, env_file, monkeypatch):

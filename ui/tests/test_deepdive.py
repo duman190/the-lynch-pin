@@ -65,37 +65,27 @@ def test_compute_levels_needs_history():
     assert compute_levels(synthetic_history(30)) is None
 
 
-def test_levels_are_part_of_the_technicals_stage(settings):
+def test_levels_in_technicals_stage_and_failure_isolation(settings):
     r = analysed(settings)
     assert r["levels"]["support"][0]["price"] == 419.5 and r["stages"]["technicals"] == "done"
 
-
-def test_levels_failure_does_not_break_technicals(settings):
     def boom(t, price=None):
         raise RuntimeError("yahoo down")
-    r = analysed(settings, levels=boom)
-    assert r["levels"] is None and r["stages"]["technicals"] == "done" and r["technicals"]["signal"] == "BULLISH"
+    r2 = analysed(settings, levels=boom)
+    assert r2["levels"] is None and r2["stages"]["technicals"] == "done" and r2["technicals"]["signal"] == "BULLISH"
 
 
 # ── prompt ──────────────────────────────────────────────────────────────────
-def test_prompt_role_workflow_loop_and_report(settings):
-    p = build_deep_dive(analysed(settings), AI, "included")
+def test_prompt_structure_quant_data_ai_and_notes(settings):
+    data = analysed(settings)
+    p = build_deep_dive(data, AI, "included")
     assert p.startswith("You are a senior portfolio manager at a long-only fundamental hedge fund")
     assert "Microsoft Corporation ($MSFT)" in p and "underperform the S&P 500" in p
     for must in ("last two quarterly earnings releases", "earnings call transcripts", "10-Q",
                  "FICO", "antitrust", "Meta", "capex", "Red flags", "Repeat this step until another pass would not change",
                  "INVEST, WATCHLIST or PASS", "Price levels to watch", "Signals and news to watch",
-                 "cite each fact with its source and date"):
-        assert must in p, must
-    # the steps come before the attached data, the data before the AI note, the notes last
-    order = [p.index(x) for x in ("## How to work", "## Report format", "=== LYNCH PIN DATA", "=== LOCAL AI OVERVIEW",
-                                  "=== NOTES ON THE DATA")]
-    assert order == sorted(order)
-
-
-def test_prompt_attaches_quant_data_and_levels(settings):
-    p = build_deep_dive(analysed(settings), AI, "included")
-    for must in ("Price: $430.00 · Market cap: $3.20T", "PEG 1.68 · historical mean 1.72", "Dev -0.19 SD (cheaper",
+                 "cite each fact with its source and date",
+                 "Price: $430.00 · Market cap: $3.20T", "PEG 1.68 · historical mean 1.72", "Dev -0.19 SD (cheaper",
                  "Trailing PE 28.7 (GAAP EPS last 12 months ≈ $14.98) · Forward PE 21.8 (next fiscal year consensus EPS ≈ $19.72)",
                  "Bull +15.0% · Base +13.5% · Bear +12.1%", "Grade A+", "Revenue: +18%\n",
                  "G&A: +40% (costs outgrowing revenue)", "Synthetic credit rating AAA", "Interest coverage (x): 50.9",
@@ -104,27 +94,29 @@ def test_prompt_attaches_quant_data_and_levels(settings):
                  "Support, nearest first: $419.50 (P(touch) 1M 62%), $401.20 (P(touch) 1M 31%)",
                  "point of control $425.10", "1-month expected range: ±1σ $399.00 - $461.00",
                  "52-week high $468.00", "Bull signals: 60% accurate (22 signals)", "Stronger side: BULL",
-                 "Yahoo consensus only"):
+                 "Yahoo consensus only",
+                 "LOCAL AI OVERVIEW (qwen3.8-27b-splash", "Overview: A sleep-well compounder.",
+                 "Stomach test: AI capex could compress margins.",
+                 "The forward PE is the valuation anchor", "Don't rebuild the forward multiple from a single quarter",
+                 "Trailing PE = price / GAAP EPS of the last 12 months",
+                 "marketable securities and long-term investments are excluded",
+                 "State the S&P 500 return you assume", "the expected annual return if bought there",
+                 "sources you read in full"):
         assert must in p, must
+    assert "likely include one-off gains" not in p  # MSFT: trailing EPS below forward, nothing to flag
+    order = [p.index(x) for x in ("## How to work", "## Report format", "=== LYNCH PIN DATA", "=== LOCAL AI OVERVIEW",
+                                  "=== NOTES ON THE DATA")]
+    assert order == sorted(order)
+    assert "still being written" in build_deep_dive(data, None, "pending")
+    assert "not available" in build_deep_dive(data, None, "unavailable")
 
 
-def test_prompt_points_to_52w_extremes_when_no_pivot_level(settings):
+def test_prompt_variants_52w_nodata_enriched_and_inflated_eps(settings, monkeypatch):
     lv = dict(fakes.LEVELS, resistance=[], support=[])
     p = build_deep_dive(analysed(settings, levels=lambda t, price=None: lv))
     assert "Resistance, nearest first: none from the last 6 months' pivots; the next reference is the 52-week high $468.00" in p
     assert "the next reference is the 52-week low $344.00" in p
 
-
-def test_prompt_attaches_ai_overview_or_says_why_not(settings):
-    data = analysed(settings)
-    p = build_deep_dive(data, AI, "included")
-    assert "LOCAL AI OVERVIEW (qwen3.8-27b-splash" in p and "Overview: A sleep-well compounder." in p
-    assert "Stomach test: AI capex could compress margins." in p
-    assert "still being written" in build_deep_dive(data, None, "pending")
-    assert "not available" in build_deep_dive(data, None, "unavailable")
-
-
-def test_prompt_for_nodata_ticker(settings):
     eng = type("E", (fakes.FakeEngine,), {"infos": {"RIVN": dict(fakes.MSFT_INFO, forwardPE=-4.0,
                                                                    longName="Rivian")}, "rows": {}})
     data = TickerAnalyzer(settings, backends=fakes.backends(engine=eng)).run("RIVN")
@@ -132,10 +124,15 @@ def test_prompt_for_nodata_ticker(settings):
     assert data["status"] == "nodata" and "No GARP valuation: no GARP data (negative or absent forward earnings)" in p
     assert "Rivian ($RIVN)" in p and "PRICE LEVELS TO WATCH" in p and "Support, nearest first" in p
 
-
-def test_enriched_growth_is_named(settings, monkeypatch):
     monkeypatch.setenv("FMP_API_KEY", "k")
     assert "enriched: Yahoo + FMP analyst estimates" in build_deep_dive(analysed(settings))
+
+    # GOOGL-like: trailing PE 17.2 on gain-inflated GAAP EPS, forward PE 22.7 on next-year consensus
+    eng2 = type("E", (fakes.FakeEngine,), {"rows": {"MSFT": dict(fakes.MSFT_ROW, PE=17.2, FwdPE=22.7)},
+                                           "infos": {"MSFT": dict(fakes.MSFT_INFO, currentPrice=342.75)}})
+    p2 = build_deep_dive(analysed(settings, engine=eng2))
+    assert "trailing earnings likely include one-off gains, so the trailing PE understates the multiple" in p2
+    assert "(GAAP EPS last 12 months ≈ $19.93)" in p2 and "(next fiscal year consensus EPS ≈ $15.10)" in p2
 
 
 # ── jobs + HTTP ─────────────────────────────────────────────────────────────
@@ -186,22 +183,3 @@ def test_deepdive_ai_pending_while_generating(settings):
     assert jm.deep_dive("MSFT")["ai"] == "unavailable"
     jm._ai_inflight["MSFT"] = object()
     assert jm.deep_dive("MSFT")["ai"] == "pending"
-
-
-def test_prompt_explains_both_multiples_and_cash(settings):
-    p = build_deep_dive(analysed(settings), AI, "included")
-    assert "The forward PE is the valuation anchor" in p and "Don't rebuild the forward multiple from a single quarter" in p
-    assert "Trailing PE = price / GAAP EPS of the last 12 months" in p
-    assert "marketable securities and long-term investments are excluded" in p
-    assert "State the S&P 500 return you assume" in p and "the expected annual return if bought there" in p
-    assert "sources you read in full" in p
-    assert "likely include one-off gains" not in p  # MSFT: trailing EPS below forward, nothing to flag
-
-
-def test_prompt_flags_gain_inflated_trailing_eps(settings):
-    # GOOGL-like: trailing PE 17.2 on gain-inflated GAAP EPS, forward PE 22.7 on next-year consensus
-    eng = type("E", (fakes.FakeEngine,), {"rows": {"MSFT": dict(fakes.MSFT_ROW, PE=17.2, FwdPE=22.7)},
-                                           "infos": {"MSFT": dict(fakes.MSFT_INFO, currentPrice=342.75)}})
-    p = build_deep_dive(analysed(settings, engine=eng))
-    assert "trailing earnings likely include one-off gains, so the trailing PE understates the multiple" in p
-    assert "(GAAP EPS last 12 months ≈ $19.93)" in p and "(next fiscal year consensus EPS ≈ $15.10)" in p

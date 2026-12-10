@@ -44,22 +44,22 @@ def test_survives_a_restart(tmp_path):
 
 
 def _grab(path, n, out):
-    b = FmpBudget(path, limit=25)
+    b = FmpBudget(path, limit=15)
     out.put(sum(bool(b.acquire(f"P{os.getpid()}")) for _ in range(n)))
 
 
 def test_processes_share_one_count(tmp_path):
     path = str(tmp_path / "b.sqlite3")
-    FmpBudget(path, limit=25)
+    FmpBudget(path, limit=15)
     ctx = mp.get_context("spawn")
     out = ctx.Queue()
-    procs = [ctx.Process(target=_grab, args=(path, 10, out)) for _ in range(5)]  # 50 asks for 25 slots
+    procs = [ctx.Process(target=_grab, args=(path, 10, out)) for _ in range(3)]  # 30 asks for 15 slots
     for p in procs:
         p.start()
     granted = sum(out.get(timeout=60) for _ in procs)
     for p in procs:
         p.join(timeout=60)
-    assert granted == 25
+    assert granted == 15
 
 
 class FakeResp:
@@ -110,20 +110,16 @@ def test_every_answered_request_counts(tmp_path, fmp):
     assert ge._fmp_5y_growth("TSM") is None and len(calls) == n                 # spent: no request at all
 
 
-def test_network_error_does_not_count(tmp_path, fmp, monkeypatch):
+def test_network_error_no_key_and_no_gate(tmp_path, fmp, monkeypatch):
     ge, calls, replies = fmp
-    b = FmpBudget(str(tmp_path / "b.sqlite3"), limit=2, clock=Clock())
+    b = FmpBudget(str(tmp_path / "b.sqlite3"), limit=3, clock=Clock())
     ge.FMP_GATE = b.acquire
+    orig_get = ge._SESSION.get
     def boom(url):
         raise ConnectionError("down")
     monkeypatch.setattr(ge._SESSION, "get", boom)
     assert ge._fmp_5y_growth("NVDA") is None and b.status()["used"] == 0
-
-
-def test_no_key_or_no_gate(tmp_path, fmp, monkeypatch):
-    ge, calls, replies = fmp
-    b = FmpBudget(str(tmp_path / "b.sqlite3"), limit=3, clock=Clock())
-    ge.FMP_GATE = b.acquire
+    monkeypatch.setattr(ge._SESSION, "get", orig_get)
     monkeypatch.setattr(ge, "FMP_KEY", None)
     assert ge._fmp_5y_growth("NVDA") is None and not calls and b.status()["used"] == 0  # no key: nothing spent
     monkeypatch.setattr(ge, "FMP_KEY", "test-key")
@@ -173,42 +169,52 @@ PREMIUM = FakeResp(402, text="Premium Query Parameter: 'Special Endpoint : This 
                              "available under your current subscription ...")
 
 
-@pytest.mark.parametrize("reply", [PREMIUM, FakeResp(402, {"Error Message": "Premium Query Parameter"}),
-                                   FakeResp(data=[]), FakeResp(data=THIN),
-                                   FakeResp(data=[dict(e, epsAvg=2.0) for e in ESTIMATES])])  # flat: no growth
-def test_a_ticker_fmp_has_nothing_for_is_skipped_for_30_days(installed, reply):
+def test_a_ticker_fmp_has_nothing_for_is_skipped_for_30_days(installed):
     ge, calls, replies, b, clock = installed
-    replies[:] = [reply]
-    assert ge._fmp_5y_growth("tsm") is None and len(calls) == 1 and b.status()["used"] == 1
-    assert b.status()["unenriched"] == 1
-    for _ in range(3):  # looked up again: no request, nothing spent
-        assert ge._fmp_5y_growth("TSM") is None
-    assert len(calls) == 1 and b.status()["used"] == 1
+    no_data_replies = [
+        PREMIUM, FakeResp(402, {"Error Message": "Premium Query Parameter"}),
+        FakeResp(data=[]), FakeResp(data=THIN),
+        FakeResp(data=[dict(e, epsAvg=2.0) for e in ESTIMATES]),  # flat: no growth
+    ]
+    for i, reply in enumerate(no_data_replies):
+        sym = f"TSM{i}"
+        calls_before = len(calls)
+        replies[:] = [reply]
+        assert ge._fmp_5y_growth(sym.lower()) is None and len(calls) == calls_before + 1
+        assert b.status()["unenriched"] == i + 1
+        for _ in range(2):  # looked up again: no request, nothing spent
+            assert ge._fmp_5y_growth(sym) is None
+        assert len(calls) == calls_before + 1
     replies[:] = [FakeResp(data=ESTIMATES)]
-    assert round(ge._fmp_5y_growth("NVDA")) == 15 and len(calls) == 2  # other tickers are asked as usual
+    assert round(ge._fmp_5y_growth("NVDA")) == 15  # other tickers are asked as usual
     clock.t += 30 * 86400 - 1
-    assert ge._fmp_5y_growth("TSM") is None and len(calls) == 2  # still within the 30 days
+    n = len(calls)
+    assert ge._fmp_5y_growth("TSM0") is None and len(calls) == n  # still within the 30 days
     clock.t += 1
     replies[:] = [FakeResp(data=ESTIMATES)]
-    assert round(ge._fmp_5y_growth("TSM")) == 15 and len(calls) == 3  # 30 days on: asked again
+    assert round(ge._fmp_5y_growth("TSM0")) == 15 and len(calls) == n + 1  # 30 days on: asked again
     assert b.status()["unenriched"] == 0
 
 
-@pytest.mark.parametrize("replies_", [
-    [FakeResp(200, {"Error Message": "Limit Reach"})],         # FMP's own daily cap
-    [FakeResp(403, {"Error Message": "Invalid API KEY"})],     # a rejected key
-    [FakeResp(401, None)],
-    [FakeResp(429), FakeResp(429)],                            # rate-limited twice
-    [FakeResp(500, None)], [FakeResp(503, None)],              # FMP unavailable
-    [FakeResp(200, text="<html>maintenance</html>")],          # not JSON
-])
-def test_answers_that_say_nothing_about_the_ticker_never_skip_it(installed, replies_):
+def test_answers_that_say_nothing_about_the_ticker_never_skip_it(installed):
     ge, calls, replies, b, clock = installed
-    replies[:] = list(replies_)
-    assert ge._fmp_5y_growth("TSM") is None
+    for replies_ in [
+        [FakeResp(200, {"Error Message": "Limit Reach"})],         # FMP's own daily cap
+        [FakeResp(403, {"Error Message": "Invalid API KEY"})],     # a rejected key
+        [FakeResp(401, None)],
+        [FakeResp(429), FakeResp(429)],                            # rate-limited twice
+        [FakeResp(500, None)], [FakeResp(503, None)],              # FMP unavailable
+        [FakeResp(200, text="<html>maintenance</html>")],          # not JSON
+    ]:
+        replies[:] = list(replies_)
+        assert ge._fmp_5y_growth("TSM") is None and b.status()["unenriched"] == 0
+        replies[:] = [FakeResp(data=ESTIMATES)]
+        assert round(ge._fmp_5y_growth("TSM")) == 15  # asked again next time
+    # A ticker FMP did enrich is asked again on its next analysis
+    n = len(calls)
+    replies[:] = [FakeResp(data=ESTIMATES), FakeResp(data=ESTIMATES)]
+    assert ge._fmp_5y_growth("NVDA") and ge._fmp_5y_growth("NVDA") and len(calls) == n + 2
     assert b.status()["unenriched"] == 0
-    replies[:] = [FakeResp(data=ESTIMATES)]
-    assert round(ge._fmp_5y_growth("TSM")) == 15  # asked again next time
 
 
 def test_a_network_error_or_a_spent_budget_never_skips_a_ticker(installed, monkeypatch, tmp_path):
@@ -221,14 +227,6 @@ def test_a_network_error_or_a_spent_budget_never_skips_a_ticker(installed, monke
     monkeypatch.setattr(ge._SESSION, "get", get)
     b.limit = 0  # spent: nothing is sent
     assert ge._fmp_5y_growth("TSM") is None and b.status()["unenriched"] == 0 and not calls
-
-
-def test_enriched_or_capped_by_fmp_never_skips(installed):
-    """A ticker FMP did enrich is asked again on its next analysis, as before."""
-    ge, calls, replies, b, clock = installed
-    replies[:] = [FakeResp(data=ESTIMATES), FakeResp(data=ESTIMATES)]
-    assert ge._fmp_5y_growth("NVDA") and ge._fmp_5y_growth("NVDA") and len(calls) == 2
-    assert b.status()["unenriched"] == 0
 
 
 def test_estimate_growth_skips_fmp_for_a_ticker_it_had_nothing_for(installed):

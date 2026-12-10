@@ -45,7 +45,7 @@ def overlap(a, b):
 
 
 # ── settings ────────────────────────────────────────────────────────────────
-def test_worker_count_defaults(monkeypatch):
+def test_worker_count_settings_and_cli(monkeypatch):
     monkeypatch.setattr(config, "available_mb", lambda: 64 * 1024)
     s = Settings()
     assert s.workers == 0
@@ -61,16 +61,12 @@ def test_worker_count_defaults(monkeypatch):
     s.workers = 3
     assert s.analysis_workers(with_ai=True) == s.analysis_workers(with_ai=False) == 3
 
-
-def test_auto_workers_fit_in_free_memory(monkeypatch):
     assert auto_workers(free_mb=64 * 1024) == CPU_WORKERS
     assert auto_workers(free_mb=5 * config.WORKER_MB + 50) == min(5, CPU_WORKERS)
     assert auto_workers(free_mb=100) == 2  # never below two
     monkeypatch.setattr(config, "available_mb", lambda: None)  # psutil missing: CPU-based
     assert auto_workers() == CPU_WORKERS
 
-
-def test_workers_flag_and_env(monkeypatch):
     assert parse_args(["--workers", "6"])[0].workers == 6
     assert parse_args(["--workers", "-2"])[0].workers == 0
     monkeypatch.setenv("LYNCH_UI_WORKERS", "5")
@@ -106,15 +102,26 @@ def test_thread_workers_analyse_at_the_same_time(settings):
 
 
 # ── worker processes ────────────────────────────────────────────────────────
-def test_process_workers_analyse_in_parallel(settings):
+def test_process_workers_analyse_in_parallel_and_stream_stages(settings):
     store = DayStore()
     jm = JobManager(settings, store=store, workers=2, processes=True, backends_spec=SPEC, deadline=60)
     try:
         assert jm.request("SLOWA")["status"] in ("queued", "running")
         jm.request("SLOWB")
-        a, b = wait_final(jm, "SLOWA"), wait_final(jm, "SLOWB")
-        assert a["status"] == b["status"] == "done"
-        assert overlap(jm._recent["SLOWA"], jm._recent["SLOWB"])  # 1 s edge stages ran side by side
+        seen, a = set(), None
+        t0 = time.time()
+        while time.time() - t0 < 30:
+            snap = jm.request("SLOWA", poll=True)
+            if snap["status"] == "running" and snap["stage"]:
+                seen.add(snap["stage"])
+                assert snap["data"]["ticker"] == "SLOWA"
+            if snap["status"] in ("done", "nodata", "error"):
+                a = snap
+                break
+            time.sleep(0.02)
+        b = wait_final(jm, "SLOWB")
+        assert a["status"] == b["status"] == "done" and "edge" in seen
+        assert overlap(jm._recent["SLOWA"], jm._recent["SLOWB"])  # edge stages ran side by side
         entry = store.peek("SLOWA")
         assert entry["name"] == "SLOWA Inc." and entry["stages"]["plot"] == "done"
         assert entry["plot_url"].startswith("/plots/SLOWA.png") and jm.plot_path("SLOWA").endswith(".png")
@@ -125,34 +132,18 @@ def test_process_workers_analyse_in_parallel(settings):
     assert not wait_no_children(), "worker processes outlived shutdown"
 
 
-def test_process_worker_streams_stage_progress(settings):
-    jm = JobManager(settings, store=DayStore(), workers=2, processes=True, backends_spec=SPEC, deadline=60)
-    try:
-        jm.request("SLOWP")
-        seen = set()
-        t0 = time.time()
-        while time.time() - t0 < 30:
-            snap = jm.request("SLOWP", poll=True)
-            if snap["status"] == "running" and snap["stage"]:
-                seen.add(snap["stage"])
-                assert snap["data"]["ticker"] == "SLOWP"
-            if snap["status"] == "done":
-                break
-            time.sleep(0.02)
-        assert "edge" in seen and snap["status"] == "done"  # partial results arrived before the end
-    finally:
-        jm.shutdown()
-
-
 def test_process_watchdog_kills_hung_worker_and_replaces_it(settings):
     store = DayStore()
-    jm = JobManager(settings, store=store, workers=1, processes=True, backends_spec=SPEC, deadline=6)
+    jm = JobManager(settings, store=store, workers=1, processes=True, backends_spec=SPEC, deadline=1.5)
     try:
         jm.request("HANG")
         snap = wait_final(jm, "HANG", timeout=20)
         assert snap["status"] == "error" and "timed out" in snap["error"]
+        jm.deadline = 30
         assert wait_final(jm, "MSFT")["status"] == "done"  # a fresh worker process took over
-        time.sleep(0.5)
+        t0 = time.time()
+        while len(mp.active_children()) != 1 and time.time() - t0 < 3:
+            time.sleep(0.05)
         assert len(mp.active_children()) == 1  # the hung process was killed, not orphaned
         assert store.peek("HANG") is None
     finally:
@@ -160,27 +151,21 @@ def test_process_watchdog_kills_hung_worker_and_replaces_it(settings):
     assert not wait_no_children()
 
 
-def test_process_worker_crash_fails_the_job_only(settings):
+def test_process_worker_crash_replaces_worker_with_single_threaded_blas(settings, monkeypatch):
+    import os
+    for k in ("OPENBLAS_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("OMP_NUM_THREADS", "2")  # set by hand: left alone
     jm = JobManager(settings, store=DayStore(), workers=1, processes=True, backends_spec=SPEC, deadline=60)
     try:
         snap = wait_final(jm, "CRASH")
         assert snap["status"] == "error" and "worker exited" in snap["error"]
-        assert wait_final(jm, "AMD")["status"] == "done"  # the worker started a new process
+        res = wait_final(jm, "ENVX")  # the worker started a new process
+        assert res["status"] == "done"
+        assert res["data"]["edge"]["env"] == {
+            "OMP_NUM_THREADS": "2", "OPENBLAS_NUM_THREADS": "1", "VECLIB_MAXIMUM_THREADS": "1"
+        }
+        assert "OPENBLAS_NUM_THREADS" not in os.environ  # the parent's own environment is restored
     finally:
         jm.shutdown()
     assert not wait_no_children()
-
-
-def test_worker_processes_run_blas_single_threaded(settings, monkeypatch):
-    import os
-    from ui.workers import ProcessRunner
-    for k in ("OPENBLAS_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
-        monkeypatch.delenv(k, raising=False)
-    monkeypatch.setenv("OMP_NUM_THREADS", "2")  # set by hand: left alone
-    r = ProcessRunner(settings, SPEC)
-    try:
-        env = r.run("ENVX")["edge"]["env"]
-    finally:
-        r.close()
-    assert env == {"OMP_NUM_THREADS": "2", "OPENBLAS_NUM_THREADS": "1", "VECLIB_MAXIMUM_THREADS": "1"}
-    assert "OPENBLAS_NUM_THREADS" not in os.environ  # the parent's own environment is restored

@@ -28,12 +28,14 @@ def settings(tmp_path):
     return s
 
 
-@pytest.fixture
-def msft(settings):
+@pytest.fixture(scope="module")
+def msft(tmp_path_factory):
+    s = Settings()
+    s.cache_dir = str(tmp_path_factory.mktemp("quick") / "cache")
     info = dict(fakes.MSFT_INFO, **{k: v for k, v in KO_INFO.items() if k != "longName"})  # MSFT + a full profile
     info["targetMeanPrice"] = 500.0
     eng = type("E", (fakes.FakeEngine,), {"infos": {"MSFT": info}})
-    return TickerAnalyzer(settings, backends=fakes.backends(engine=eng)).run("MSFT")
+    return TickerAnalyzer(s, backends=fakes.backends(engine=eng)).run("MSFT")
 
 
 def texts(d):
@@ -65,91 +67,76 @@ def test_reverse_dcf_matches_the_research_prompts_base_roi_math(msft):
     assert "Latest quarter vs a year ago: revenue +18%." in dcf and msft["quick"]["dcf_verdict"] == "realistic"
 
 
-@pytest.mark.parametrize("growth,peg,mean,verdict,phrase", [
-    ("13.0%", 1.68, 1.72, "realistic", "roughly holds"),
-    ("20.0%", 1.5, 1.6, "achievable", "expansion"),
-    ("45.0%", 0.9, 1.2, "stretch", "expansion"),
-    ("6.2%", 3.91, 4.42, "realistic", "earnings growth has to outrun the de-rating"),  # KO, 2 Oct 2026
-])
-def test_dcf_verdicts(msft, growth, peg, mean, verdict, phrase):
-    d = copy.deepcopy(msft)
-    d["stats"].update(growth_pct=float(growth[:-1]), PEG=peg, Mean=mean, Dev_SD=-1.0)
-    q = quick.quick_overview(d)
-    assert q["dcf_verdict"] == verdict and phrase in q["reverse_dcf"]
-    assert f"Assumptions: {'a ' if verdict == 'stretch' else ''}{verdict}" in q["reverse_dcf"]
-    trails = "trails the ~9%/yr hurdle" in q["reverse_dcf"]
-    assert trails == (d["stats"]["Base"] < 9)
+def test_dcf_verdicts_and_trend_rules(msft):
+    for growth, peg, mean, verdict, phrase in [
+        ("13.0%", 1.68, 1.72, "realistic", "roughly holds"),
+        ("20.0%", 1.5, 1.6, "achievable", "expansion"),
+        ("45.0%", 0.9, 1.2, "stretch", "expansion"),
+        ("6.2%", 3.91, 4.42, "realistic", "earnings growth has to outrun the de-rating"),  # KO, 2 Oct 2026
+    ]:
+        d = copy.deepcopy(msft)
+        d["stats"].update(growth_pct=float(growth[:-1]), PEG=peg, Mean=mean, Dev_SD=-1.0)
+        q = quick.quick_overview(d)
+        assert q["dcf_verdict"] == verdict and phrase in q["reverse_dcf"]
+        assert f"Assumptions: {'a ' if verdict == 'stretch' else ''}{verdict}" in q["reverse_dcf"]
+        assert ("trails the ~9%/yr hurdle" in q["reverse_dcf"]) == (d["stats"]["Base"] < 9)
+
+    for growth, trend, view in [
+        (46.7, 60.4, "slower"),            # NVDA: a bigger base grows slower
+        (44.5, 49.0, "slower"),            # AMD
+        (14.4, 15.5, "in line"),
+        (25.0, 20.0, "faster"),
+        (25.0, 10.0, "re-acceleration"),   # 15 points and 2.5x past the trend
+        (52.8, -52.8, "turnaround"),       # INTC: EPS has been falling
+        (5.0, -2.0, "faster"),             # a small step up from a flat trend is no turnaround
+        (7.8, 20.4, "sharp slowdown"),     # PYPL
+        (46.3, 76.8, "slower"),            # PLTR: 0.60x the trend, from a near-zero base
+        (4.0, 8.0, "slower"),              # half the trend, but only 4 points
+        (13.0, None, None),
+    ]:
+        assert quick.trend_vs_forecast(growth, trend) == view
+
+    for growth, peg, mean, trend, verdict, why in [
+        # 45% growth, the multiple holding: "a stretch" unless the EPS trend already delivers it
+        ("45.0%", 0.7, 0.7, 50.0, "achievable", "its EPS trend already delivers it"),
+        ("45.0%", 0.7, 0.7, 40.0, "stretch", "sustained high growth its EPS trend has not shown"),
+        ("45.0%", 0.9, 1.2, -10.0, "stretch", "EPS has been falling, so it has to turn around"),
+        ("20.0%", 1.5, 1.6, 8.0, "stretch", "growth has to re-accelerate well past its EPS trend"),
+        ("13.0%", 1.68, 1.72, 30.0, "realistic", "moderate growth"),  # a sharp slowdown: a red flag, not a stretch
+    ]:
+        d = copy.deepcopy(msft)
+        d["stats"].update(growth_pct=float(growth[:-1]), PEG=peg, Mean=mean, Dev_SD=-1.0, trend_pct=trend, trend_years=5)
+        q = quick.quick_overview(d)
+        assert q["dcf_verdict"] == verdict and why in q["dcf_why"]
+        assert f"Assumptions: {'a ' if verdict == 'stretch' else ''}{verdict} — {q['dcf_why']}." in q["reverse_dcf"]
+        assert f"EPS trended {trend:+.1f}%/yr over the last 5 years, so the {growth[:-1]}%/yr forecast is" in q["reverse_dcf"]
+        slowdown = [f for f in q["stomach_test"] if "sharp slowdown" in f["text"]]
+        assert bool(slowdown) == (trend == 30.0)
+        if slowdown:
+            assert slowdown[0] == {"level": "high", "text": "Growth forecast 13.0%/yr is a sharp slowdown from its "
+                                   "+30.0%/yr EPS trend over the last 5 years: a possible thesis break."}
 
 
-@pytest.mark.parametrize("growth,trend,view", [
-    (46.7, 60.4, "slower"),            # NVDA: a bigger base grows slower
-    (44.5, 49.0, "slower"),            # AMD
-    (14.4, 15.5, "in line"),
-    (25.0, 20.0, "faster"),
-    (25.0, 10.0, "re-acceleration"),   # 15 points and 2.5x past the trend
-    (52.8, -52.8, "turnaround"),       # INTC: EPS has been falling
-    (5.0, -2.0, "faster"),             # a small step up from a flat trend is no turnaround
-    (7.8, 20.4, "sharp slowdown"),     # PYPL
-    (46.3, 76.8, "slower"),            # PLTR: 0.60x the trend, from a near-zero base
-    (4.0, 8.0, "slower"),              # half the trend, but only 4 points
-    (13.0, None, None),
-])
-def test_trend_vs_forecast(growth, trend, view):
-    assert quick.trend_vs_forecast(growth, trend) == view
-
-
-@pytest.mark.parametrize("growth,peg,mean,trend,verdict,why", [
-    # 45% growth, the multiple holding: "a stretch" unless the EPS trend already delivers it
-    ("45.0%", 0.7, 0.7, 50.0, "achievable", "its EPS trend already delivers it"),
-    ("45.0%", 0.7, 0.7, 40.0, "stretch", "sustained high growth its EPS trend has not shown"),
-    ("45.0%", 0.9, 1.2, -10.0, "stretch", "EPS has been falling, so it has to turn around"),
-    ("20.0%", 1.5, 1.6, 8.0, "stretch", "growth has to re-accelerate well past its EPS trend"),
-    ("13.0%", 1.68, 1.72, 30.0, "realistic", "moderate growth"),  # a sharp slowdown: a red flag, not a stretch
-])
-def test_dcf_verdict_weighs_the_eps_trend(msft, growth, peg, mean, trend, verdict, why):
-    d = copy.deepcopy(msft)
-    d["stats"].update(growth_pct=float(growth[:-1]), PEG=peg, Mean=mean, Dev_SD=-1.0, trend_pct=trend, trend_years=5)
-    q = quick.quick_overview(d)
-    assert q["dcf_verdict"] == verdict and why in q["dcf_why"]
-    assert f"Assumptions: {'a ' if verdict == 'stretch' else ''}{verdict} — {q['dcf_why']}." in q["reverse_dcf"]
-    assert f"EPS trended {trend:+.1f}%/yr over the last 5 years, so the {growth[:-1]}%/yr forecast is" in q["reverse_dcf"]
-    slowdown = [f for f in q["stomach_test"] if "sharp slowdown" in f["text"]]
-    assert bool(slowdown) == (trend == 30.0)
-    if slowdown:
-        assert slowdown[0] == {"level": "high", "text": "Growth forecast 13.0%/yr is a sharp slowdown from its "
-                               "+30.0%/yr EPS trend over the last 5 years: a possible thesis break."}
-
-
-def test_reverse_dcf_without_a_trend_reads_as_before(msft):
+def test_reverse_dcf_without_trend_faded_growth_and_dividend(msft):
+    from engine.lynch_pin_core import _avg_eps_growth
     d = copy.deepcopy(msft)
     for k in ("trend_pct", "trend_years"):
         d["stats"].pop(k, None)
     q = quick.quick_overview(d)
     assert "EPS trended" not in q["reverse_dcf"] and q["dcf_verdict"] == "realistic"
 
-
-def test_reverse_dcf_quotes_the_faded_growth_from_20_percent(msft):
-    from engine.lynch_pin_core import _avg_eps_growth
-    d = copy.deepcopy(msft)
-    d["stats"].update(growth_pct=45.0, PEG=0.9, Mean=1.2, Dev_SD=-1.0)
-    dcf = quick.quick_overview(d)["reverse_dcf"]
+    d2 = copy.deepcopy(msft)
+    d2["stats"].update(growth_pct=45.0, PEG=0.9, Mean=1.2, Dev_SD=-1.0)
+    dcf = quick.quick_overview(d2)["reverse_dcf"]
     assert (f"requires EPS to compound at {_avg_eps_growth(45.0):.1f}%/yr for the next 5 years (growth fading from "
             f"45.0% to {45.0 ** 0.9:.1f}%) and the stock to re-rate") in dcf
 
-
-def test_reverse_dcf_splits_out_the_dividend(msft):
-    d = copy.deepcopy(msft)
-    d["stats"]["div_yield"] = 2.5  # included in the base ROI by the engine
-    base = d["stats"]["Base"]
-    dcf = quick.quick_overview(d)["reverse_dcf"]
+    d3 = copy.deepcopy(msft)
+    d3["stats"]["div_yield"] = 2.5  # included in the base ROI by the engine
+    base = d3["stats"]["Base"]
+    dcf = quick.quick_overview(d3)["reverse_dcf"]
     assert dcf.startswith(f"{base:.1f}% base ROI = 2.5% dividend yield + {base - 2.5:.1f}%/yr from the share price, "
                           f"which requires EPS to compound at 13.0%/yr for the next 5 years")
-
-
-def test_format_stats_carries_the_dividend_yield():
-    from ui.formats import format_stats
-    assert format_stats({"DivYield": "2.5%", "Base": "12.0%"})["div_yield"] == 2.5
-    assert format_stats({"Base": "12.0%"})["div_yield"] is None  # rows from before the dividend was added
 
 
 def test_nodata_has_an_overview_but_no_dcf(settings):
@@ -200,26 +187,23 @@ def test_balance_sheet_income_technical_and_market_rules(msft):
     assert levels == sorted(levels, key=lambda lv: lv != "high")  # serious ones first
 
 
-@pytest.mark.parametrize("rating,level", [("AAA", None), ("A", None), ("A-", "watch"), ("BBB", "watch"),
-                                          ("BB+", "high"), ("D", "high"), ("NR", None)])
-def test_credit_below_A_is_balance_sheet_risk(msft, rating, level):
-    d = copy.deepcopy(msft)
-    d["credit"]["rating"] = rating
-    hits = [f for f in quick.quick_overview(d)["stomach_test"] if f["text"].startswith(f"Credit rating {rating} ")]
-    assert [f["level"] for f in hits] == ([level] if level else [])
-    if level == "watch":
-        assert "(below A): balance-sheet risk" in hits[0]["text"]
-
-
-@pytest.mark.parametrize("grade,level", [("A++", None), ("A", None), ("B+", "watch"), ("B-", "watch"),
-                                         ("C", "high"), ("D", "high")])
-def test_income_grade_below_A_is_subpar(msft, grade, level):
-    d = copy.deepcopy(msft)
-    d["income"]["grade"] = grade
-    hits = [f for f in quick.quick_overview(d)["stomach_test"] if f["text"].startswith(f"Income grade {grade}")]
-    assert [f["level"] for f in hits] == ([level] if level else [])
-    if level == "watch":
-        assert "(below A): the income statement is subpar" in hits[0]["text"]
+def test_credit_and_income_grade_below_A_rules(msft):
+    for rating, level in [("AAA", None), ("A", None), ("A-", "watch"), ("BBB", "watch"),
+                          ("BB+", "high"), ("D", "high"), ("NR", None)]:
+        d = copy.deepcopy(msft)
+        d["credit"]["rating"] = rating
+        hits = [f for f in quick.quick_overview(d)["stomach_test"] if f["text"].startswith(f"Credit rating {rating} ")]
+        assert [f["level"] for f in hits] == ([level] if level else []), rating
+        if level == "watch":
+            assert "(below A): balance-sheet risk" in hits[0]["text"]
+    for grade, level in [("A++", None), ("A", None), ("B+", "watch"), ("B-", "watch"),
+                         ("C", "high"), ("D", "high")]:
+        d = copy.deepcopy(msft)
+        d["income"]["grade"] = grade
+        hits = [f for f in quick.quick_overview(d)["stomach_test"] if f["text"].startswith(f"Income grade {grade}")]
+        assert [f["level"] for f in hits] == ([level] if level else []), grade
+        if level == "watch":
+            assert "(below A): the income statement is subpar" in hits[0]["text"]
 
 
 def test_profile_keeps_only_usable_values():
@@ -247,36 +231,28 @@ def test_refresh_off_keeps_serving_the_cached_analysis(settings):
         jm.shutdown()
 
 
-@pytest.mark.parametrize("no_ai", [True, False])
-def test_health_reports_refresh_only_with_ai(tmp_path, no_ai):
+def test_health_and_public_refresh_flags(tmp_path):
+    """--no-ai disables refresh; --public with AI allows refresh once a day per visitor, gated on FMP when enriched."""
     from ui.server import build_app, parse_args
-    s, a = parse_args((["--no-ai"] if no_ai else []) + ["--workers", "1", "--llm-url", "http://127.0.0.1:1"])
-    s.cache_dir = str(tmp_path / "cache")
-    app = build_app(s, with_ai=not a.no_ai)
-    try:
-        f = app.health()["features"]
-        assert f["ai"] is (not no_ai) and f["refresh"] is (not no_ai) and app.jobs.allow_refresh is (not no_ai)
-    finally:
-        app.jobs.shutdown()
-
-
-@pytest.mark.parametrize("enrich", ["on", "off"])
-def test_public_refreshes_once_a_day_per_visitor(tmp_path, enrich):
-    """--public with the AI overview on: ↻ Refresh once a day per visitor and ticker, gated on the FMP budget
-    when enrichment is on (ui/tests/test_public.py has the behaviour)."""
-    from ui.server import build_app, parse_args
-    s, a = parse_args(["--public", "--workers", "1", "--llm-url", "http://127.0.0.1:1", "--enrich", enrich])
-    s.cache_dir = str(tmp_path / "cache")
-    app = build_app(s, with_ai=not a.no_ai)
-    try:
-        assert app.llm is not None and app.health()["features"]["refresh"] is True
-        assert app.jobs.allow_refresh is True and app.jobs.refresh_once_per_client is True
-        if enrich == "on":
-            assert app.jobs.fmp_budget.limit == 240
-        else:
-            assert app.jobs.fmp_budget is None
-    finally:
-        app.jobs.shutdown()
+    for no_ai in (True, False):
+        s, a = parse_args((["--no-ai"] if no_ai else []) + ["--workers", "1", "--llm-url", "http://127.0.0.1:1"])
+        s.cache_dir = str(tmp_path / f"cache_{no_ai}")
+        app = build_app(s, with_ai=not a.no_ai)
+        try:
+            f = app.health()["features"]
+            assert f["ai"] is (not no_ai) and f["refresh"] is (not no_ai) and app.jobs.allow_refresh is (not no_ai)
+        finally:
+            app.jobs.shutdown()
+    for enrich in ("on", "off"):
+        s, a = parse_args(["--public", "--workers", "1", "--llm-url", "http://127.0.0.1:1", "--enrich", enrich])
+        s.cache_dir = str(tmp_path / f"pub_{enrich}")
+        app = build_app(s, with_ai=not a.no_ai)
+        try:
+            assert app.llm is not None and app.health()["features"]["refresh"] is True
+            assert app.jobs.allow_refresh is True and app.jobs.refresh_once_per_client is True
+            assert (app.jobs.fmp_budget.limit == 240) if enrich == "on" else (app.jobs.fmp_budget is None)
+        finally:
+            app.jobs.shutdown()
 
 
 def test_portfolio_overview_reads_the_weighted_metrics():

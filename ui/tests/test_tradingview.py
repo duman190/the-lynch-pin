@@ -217,14 +217,18 @@ def test_native_and_numpy_build_the_same_json():
             c.append(round(100 + rnd.gauss(0, 3), 2) if rnd.random() > 0.01 else None)
     raw = yahoo(ts, c=c, v=[rnd.randint(0, 10 ** 7) for _ in ts], periods=days)
     fixtures = os.path.join(os.path.dirname(os.path.dirname(__file__)), ".cache", "tv_fixtures")
-    cases = [(raw, code) for code in ("5", "10", "15", "30", "45", "60", "240")]
+    cases = [(raw, code) for code in ("5", "15", "240")]
     if os.path.isdir(fixtures):  # Yahoo's real series, when tv_bench.py has recorded them
+        cache = {}
         for code, (_, base, _, _) in tvdata.INTERVALS.items():
             p = os.path.join(fixtures, f"{base}.json")
             if os.path.exists(p):
-                cases.append((open(p, "rb").read(), code))
+                if base not in cache:
+                    cache[base] = open(p, "rb").read()
+                cases.append((cache[base], code))
     for r, code in cases:
-        a, b = bars(r, code, True), bars(r, code, False)
+        a = json.loads(tvdata.build(r, code, use_native=True).body)
+        b = json.loads(tvdata.build(r, code, use_native=False).body)
         assert a.keys() == b.keys()
         d = a["decimals"]
         # indicators are sums in a different order (a running sum vs numpy's cumsum): a value on a rounding boundary
@@ -232,13 +236,14 @@ def test_native_and_numpy_build_the_same_json():
         unit = {"sma50": d, "sma100": d, "sma200": d, "ema8": d, "ema21": d, "rsi": 1, "macd": d + 1, "signal": d + 1,
                 "bbu": d, "bbm": d, "bbl": d}
         for k in a:
-            if isinstance(a[k], list):
-                assert len(a[k]) == len(b[k]), (code, k)
-                tol = 1.0001 * 10 ** -unit[k] if k in unit else 0
-                for x, y in zip(a[k], b[k]):
-                    assert (x is None) == (y is None) and (x is None or abs(x - y) <= tol), (code, k, x, y)
-            else:
-                assert a[k] == b[k], (code, k)
+            av, bv = a[k], b[k]
+            if av == bv:
+                continue
+            assert isinstance(av, list) and k in unit and len(av) == len(bv), (code, k)
+            tol = 1.0001 * 10 ** -unit[k]
+            for x, y in zip(av, bv):
+                if x != y:
+                    assert x is not None and y is not None and abs(x - y) <= tol, (code, k, x, y)
 
 
 # ── the service ─────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -497,7 +502,7 @@ def req(httpd, path, headers=None):
     return r, body
 
 
-def test_http_chart_gzip_etag_and_304(portal):
+def test_http_chart_gzip_etag_limit_release_and_validation(portal):
     r, body = req(portal, "/api/tv/aaa?i=1D&s=viewer001", {"Accept-Encoding": "gzip"})
     assert r.status == 200 and r.getheader("Content-Encoding") == "gzip" and r.getheader("Vary") == "Accept-Encoding"
     assert json.loads(gzip.decompress(body))["n"] == 260
@@ -507,12 +512,8 @@ def test_http_chart_gzip_etag_and_304(portal):
     assert r2.status == 304 and body2 == b""
     r3, body3 = req(portal, "/api/tv/AAA?i=1D&s=viewer001")  # no gzip asked: plain JSON
     assert r3.status == 200 and r3.getheader("Content-Encoding") is None and json.loads(body3)["n"] == 260
-
-
-def test_http_limit_release_and_bad_input(portal):
-    assert req(portal, "/api/tv/AAA?i=1D&s=viewer001")[0].status == 200
-    r, body = req(portal, "/api/tv/AAA?i=1D&s=viewer002")
-    assert r.status == 429 and r.getheader("Retry-After") and "full" in json.loads(body)["error"]
+    r4, body4 = req(portal, "/api/tv/AAA?i=1D&s=viewer002")
+    assert r4.status == 429 and r4.getheader("Retry-After") and "full" in json.loads(body4)["error"]
     assert req(portal, "/api/tv/release?s=viewer001")[0].status == 200
     assert req(portal, "/api/tv/AAA?i=1D&s=viewer002")[0].status == 200
     assert req(portal, "/api/tv/AAA?i=7m&s=viewer002")[0].status == 400

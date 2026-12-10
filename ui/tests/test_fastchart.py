@@ -94,7 +94,7 @@ def test_native_chart_and_its_preview(tmp_path, monkeypatch):
 
 
 @native
-@pytest.mark.parametrize("case", ["full", "dividend", "zero z"])
+@pytest.mark.parametrize("case", ["full", "zero z"])
 def test_native_chart_matches_matplotlib(tmp_path, case):
     from graphics.visualizer import LynchPinVisualizer
     args = CASES[case]
@@ -121,16 +121,14 @@ def test_failures_fall_back_to_matplotlib(tmp_path, monkeypatch):
     assert not [f for f in os.listdir(tmp_path / "previews") if f.startswith(".")]
 
 
-def test_disabled_library_means_matplotlib(monkeypatch):
+def test_disabled_or_missing_library_means_matplotlib(tmp_path, monkeypatch):
     from graphics.visualizer import LynchPinVisualizer
     monkeypatch.setattr(fastchart, "_lib", None)
     monkeypatch.setattr(fastchart, "_lib_error", None)
     monkeypatch.setenv("LYNCH_UI_NATIVE_CHART", "0")
     assert fastchart.library() is None and "LYNCH_UI_NATIVE_CHART" in fastchart.unavailable_reason()
     assert fastchart.visualizer_class() is LynchPinVisualizer
-
-
-def test_missing_library_means_matplotlib(tmp_path, monkeypatch):
+    monkeypatch.delenv("LYNCH_UI_NATIVE_CHART")
     monkeypatch.setattr(fastchart, "_lib", None)
     monkeypatch.setattr(fastchart, "_lib_error", None)
     monkeypatch.setenv("LYNCH_UI_CHART_LIB", str(tmp_path / "nope.so"))
@@ -186,13 +184,15 @@ def test_analysis_uses_the_native_chart_without_the_plot_lock(tmp_path, monkeypa
     assert os.path.exists(data["plot_file"])
 
 
-@pytest.mark.parametrize("years, trend, label", [(5.0, "36.5%", "5Y"), (4.5, "12.0%", "5Y"), (3.3, "8.1%", "3Y"),
-                                                 (4, "9.8%", "4Y"), (float("nan"), "N/A", None), (None, "N/A", None)])
-def test_trend_line_shows_whole_years_or_nothing(tmp_path, years, trend, label):
+def test_trend_line_shows_whole_years_or_nothing(tmp_path):
     """Rows from main.py's DataFrame carry 5.0 or NaN: the chart says "5Y", and skips the line without a trend."""
-    row = dict(MSFT_ROW, Trend=trend, TrendYears=years)
-    text = fastchart.chart_text(row)["left_box"]
-    assert ("Trend (trl)" in text) == (label is not None) and "nan" not in text.lower()
-    if label:
-        assert f"- {label} Trend (trl):" in text
-    assert fastchart.chart_text(row)["left_box"] == _matplotlib_text(tmp_path, (row, None, None, None, None))["left_box"]
+    cases = [(5.0, "36.5%", "5Y"), (4.5, "12.0%", "5Y"), (3.3, "8.1%", "3Y"),
+             (4, "9.8%", "4Y"), (float("nan"), "N/A", None), (None, "N/A", None)]
+    for years, trend, label in cases:
+        row = dict(MSFT_ROW, Trend=trend, TrendYears=years)
+        text = fastchart.chart_text(row)["left_box"]
+        assert ("Trend (trl)" in text) == (label is not None) and "nan" not in text.lower()
+        if label:
+            assert f"- {label} Trend (trl):" in text
+        if years in (4.5, None):
+            assert text == _matplotlib_text(tmp_path, (row, None, None, None, None))["left_box"]

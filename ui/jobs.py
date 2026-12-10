@@ -807,6 +807,7 @@ class JobManager:
         if self._ai_running.get(job.gen) is job:
             del self._ai_running[job.gen]
         job.stream.finish(self._ai_snapshot(job))
+        self._cv.notify_all()
 
     def cache_stats(self):
         st = dict(self.store.stats())
@@ -932,7 +933,10 @@ class JobManager:
             while True:
                 with self._cv:
                     while not self._may_start() and not self._stop and token in self._live:
-                        self._cv.wait(1.0)
+                        wait_s = 1.0
+                        if self._queue and self._limited and not self._probing:
+                            wait_s = min(1.0, max(0.01, self._cooldown_until - self._clock()))
+                        self._cv.wait(wait_s)
                     if self._stop or token not in self._live:
                         return
                     job = self._queue.popleft()

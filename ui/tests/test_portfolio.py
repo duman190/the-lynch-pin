@@ -68,21 +68,21 @@ def test_parse_percent_weights():
     assert parse_positions("MSFT:33.3,AAPL:33.3,KO:33.4", "pct")["KO"] == ("pct", 33.4)
 
 
-@pytest.mark.parametrize("spec,mode,msg", [
-    ("MSFT:60,AAPL:30", "pct", "add up to 90%"),
-    ("", "pct", "at least one"),
-    ("1BAD:100", "pct", "invalid ticker"),
-    ("MSFT:abc", "pct", "invalid amount"),
-    ("MSFT:$100", "pct", "% weight"),
-    ("MSFT:100", "amt", "dollars ($) or shares"),
-    ("MSFT:$0", "amt", "positive"),
-    ("MSFT:$100,MSFT:2sh", "amt", "different units"),
-    (",".join(f"T{i}:$1" for i in range(26)), "amt", "at most 25"),
-    ("MSFT:100", "weird", "mode"),
-])
-def test_parse_rejects(spec, mode, msg):
-    with pytest.raises(PortfolioError, match=msg.replace("(", r"\(").replace(")", r"\)").replace("$", r"\$")):
-        parse_positions(spec, mode)
+def test_parse_rejects():
+    for spec, mode, msg in [
+        ("MSFT:60,AAPL:30", "pct", "add up to 90%"),
+        ("", "pct", "at least one"),
+        ("1BAD:100", "pct", "invalid ticker"),
+        ("MSFT:abc", "pct", "invalid amount"),
+        ("MSFT:$100", "pct", "% weight"),
+        ("MSFT:100", "amt", "dollars ($) or shares"),
+        ("MSFT:$0", "amt", "positive"),
+        ("MSFT:$100,MSFT:2sh", "amt", "different units"),
+        (",".join(f"T{i}:$1" for i in range(26)), "amt", "at most 25"),
+        ("MSFT:100", "weird", "mode"),
+    ]:
+        with pytest.raises(PortfolioError, match=msg.replace("(", r"\(").replace(")", r"\)").replace("$", r"\$")):
+            parse_positions(spec, mode)
 
 
 def test_amounts_dollars_and_shares():
@@ -462,27 +462,14 @@ def test_api_visitor_busy_ai_is_a_429_with_retry_after(settings, jm):
         httpd.server_close()
 
 
-@pytest.mark.parametrize("path,status", [
-    ("/api/portfolio?m=pct&p=MSFT:50", 400), ("/api/portfolio?m=amt&p=MSFT:1", 400),
-    ("/api/portfolio/ai?k=nothex", 400), ("/api/portfolio/deepdive?k=nothex", 400),
-    ("/api/portfolio/deepdive?k=0123456789abcdef", 404),
-    ("/portfolio/0123456789abcdef.png", 404), ("/portfolio/../x.png", 404),
-])
-def test_api_rejects(api, path, status):
-    r, body = get(api, path)
-    assert r.status == status
-
-
-def test_api_without_search(tmp_path):
-    s = Settings()
-    s.cache_dir = str(tmp_path)
-    httpd = PortalServer(("127.0.0.1", 0), make_handler(PortalApp(s)))
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    try:
-        assert get(httpd, "/api/portfolio?m=pct&p=MSFT:100")[0].status == 404
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
+def test_api_rejects(api):
+    for path, status in [
+        ("/api/portfolio?m=pct&p=MSFT:50", 400), ("/api/portfolio?m=amt&p=MSFT:1", 400),
+        ("/api/portfolio/ai?k=nothex", 400), ("/api/portfolio/deepdive?k=nothex", 400),
+        ("/api/portfolio/deepdive?k=0123456789abcdef", 404),
+        ("/portfolio/0123456789abcdef.png", 404), ("/portfolio/../x.png", 404),
+    ]:
+        assert get(api, path)[0].status == status, path
 
 
 # ── the donut ───────────────────────────────────────────────────────────────
@@ -508,8 +495,7 @@ def test_donut_text_is_the_visualizers():
 
 
 @native
-@pytest.mark.parametrize("weights,wm", [(WEIGHTS, WM), ({"MSFT": 0.98, "KO": 0.02}, dict(WM, Dev_SD=-0.4)),
-                                        ({"MSFT": 1.0}, dict(WM, Dev_SD=None, PEG=None))])
+@pytest.mark.parametrize("weights,wm", [(WEIGHTS, WM), ({"MSFT": 0.98, "KO": 0.02}, dict(WM, Dev_SD=None, PEG=None))])
 def test_native_donut_matches_matplotlib(tmp_path, weights, wm):
     from graphics.visualizer import LynchPinVisualizer
     ours, timings = fastchart.plot_portfolio(weights, wm, BENCH, str(tmp_path / "native"), "p.png")

@@ -14,12 +14,19 @@ from ui.server import PortalApp, PortalServer, make_handler
 from ui.tests import fake_lmstudio, fakes
 
 
-@pytest.fixture
-def lm():
+@pytest.fixture(scope="module")
+def _lm_server():
     httpd, state = fake_lmstudio.serve()
     yield f"http://127.0.0.1:{httpd.server_address[1]}", state
     httpd.shutdown()
     httpd.server_close()
+
+
+@pytest.fixture
+def lm(_lm_server):
+    url, state = _lm_server
+    state.clear()
+    return url, state
 
 
 @pytest.fixture
@@ -29,16 +36,6 @@ def settings(tmp_path, lm):
     s.llm_base_url = lm[0]
     s.llm_reasoning = "on"  # most tests exercise the thinking stream; the "off" switch has its own tests
     return s
-
-
-def test_defaults_are_configurable(monkeypatch):
-    assert Settings().llm_ctx == 65536 and Settings().llm_base_url == "http://127.0.0.1:1234"
-    assert Settings().llm_reasoning == "low"
-    assert Settings().llm_model == ""
-    monkeypatch.setenv("LYNCH_LLM_MODEL", "google/gemma-3-27b")
-    monkeypatch.setenv("LYNCH_LLM_CTX", "32768")
-    s = Settings()
-    assert s.llm_model == "google/gemma-3-27b" and s.llm_ctx == 32768
 
 
 def test_switchboard_defaults(monkeypatch, tmp_path):
@@ -69,8 +66,15 @@ def test_switchboard_defaults(monkeypatch, tmp_path):
     assert (Settings().llm_base_url, Settings().llm_model) == ("http://127.0.0.1:1234", "")
 
 
-def test_cli_overrides():
+def test_cli_overrides(monkeypatch):
     from ui.server import parse_args
+    assert Settings().llm_ctx == 65536 and Settings().llm_base_url == "http://127.0.0.1:1234"
+    assert Settings().llm_reasoning == "low" and Settings().llm_model == ""
+    monkeypatch.setenv("LYNCH_LLM_MODEL", "google/gemma-3-27b")
+    monkeypatch.setenv("LYNCH_LLM_CTX", "32768")
+    assert Settings().llm_model == "google/gemma-3-27b" and Settings().llm_ctx == 32768
+    monkeypatch.delenv("LYNCH_LLM_MODEL")
+    monkeypatch.delenv("LYNCH_LLM_CTX")
     s, _ = parse_args(["--llm-model", "qwen3-8b", "--llm-ctx", "16384", "--llm-url", "http://10.0.0.5:8080/",
                        "--llm-reasoning", "on"])
     assert (s.llm_model, s.llm_ctx, s.llm_base_url, s.llm_reasoning) == ("qwen3-8b", 16384, "http://10.0.0.5:8080", "on")
@@ -105,11 +109,6 @@ def test_reasoning_off_sends_switch_and_skips_thinking(settings, lm):
     assert text.startswith("🤖:") and c.status()["reasoning"] == "off"
 
 
-def test_reasoning_on_leaves_server_default(settings, lm):
-    text, meta = L.LocalLLMClient(settings).generate("- MSFT: x")
-    assert "reasoning_effort" not in lm[1]["requests"][-1][1] and meta["metrics"]["reasoning_tokens"] > 0
-
-
 def test_reasoning_effort_levels_sent_on_prime_and_generate(settings, lm):
     settings.llm_reasoning = "xhigh"
     c = L.LocalLLMClient(settings)
@@ -139,24 +138,28 @@ def test_strip_thinking():
     assert L.strip_thinking("plain") == "plain"
 
 
-def test_status_offline_is_quiet():
-    s = Settings()
-    s.llm_base_url = "http://127.0.0.1:9"  # nothing listens on discard port
-    st = L.LocalLLMClient(s).status()
-    assert st["available"] is False and "not reachable" in st["reason"] and st["ctx"] == 65536
-
-
-def test_status_prefers_loaded_model_and_real_ctx(settings, lm):
+def test_status_probes_loaded_jit_missing_and_offline(settings, lm, monkeypatch):
     lm[1]["loaded_ctx"] = 8192
     st = L.LocalLLMClient(settings).status()
     assert st["available"] and st["model"] == fake_lmstudio.MODEL
     assert st["model_short"] == "qwen3-30b-a3b" and st["ctx"] == 8192 and st["ctx_configured"] == 65536
 
+    lm[1]["state"] = "not-loaded"
+    st = L.LocalLLMClient(settings).status()
+    assert st["available"] and st["ctx_loaded"] is None and "JIT" in st["warning"]
+    lm[1].pop("state")
 
-def test_configured_model_must_exist(settings):
     settings.llm_model = "does-not-exist"
     st = L.LocalLLMClient(settings).status()
     assert st["available"] is False and "not available" in st["reason"]
+    c = L.LocalLLMClient(settings)
+    monkeypatch.setattr(c, "_native_models", lambda: [])
+    assert c.status()["available"] is False
+
+    offline = Settings()
+    offline.llm_base_url = "http://127.0.0.1:9"  # nothing listens on discard port
+    st = L.LocalLLMClient(offline).status()
+    assert st["available"] is False and "not reachable" in st["reason"] and st["ctx"] == 65536
 
 
 def test_generate_streams_with_metrics_and_separates_reasoning(settings, lm):
@@ -164,7 +167,7 @@ def test_generate_streams_with_metrics_and_separates_reasoning(settings, lm):
     c = L.LocalLLMClient(settings)
     text, meta = c.generate("- MSFT: PE 28", on_delta=lambda r, t, m: seen.append((r, t, dict(m))))
     path, req = lm[1]["requests"][-1]
-    assert path == "/v1/chat/completions" and req["stream"] is True
+    assert path == "/v1/chat/completions" and req["stream"] is True and "reasoning_effort" not in req
     assert req["stream_options"] == {"include_usage": True}
     assert req["model"] == fake_lmstudio.MODEL and req["max_tokens"] == settings.llm_max_tokens == 8192
     assert text.startswith("🤖:") and fake_lmstudio.REASONING not in text
@@ -186,11 +189,11 @@ def test_inline_think_tags_are_split_while_streaming(settings, lm):
 
 
 def test_tokens_are_delivered_one_by_one_as_sent(settings, lm):
-    lm[1].update(delay=0.2, limit=6)
+    lm[1].update(delay=0.04, limit=5)
     stamps = []
     L.LocalLLMClient(settings).generate("- MSFT: x", on_delta=lambda r, t, m: stamps.append(time.monotonic()))
     gaps = [b - a for a, b in zip(stamps, stamps[1:])]
-    assert len(stamps) == 6 and all(g > 0.12 for g in gaps), gaps  # no batching of several tokens per read
+    assert len(stamps) == 5 and all(g > 0.02 for g in gaps), gaps  # no batching of several tokens per read
 
 
 def test_prefilled_think_is_moved_out_of_the_answer(settings, lm):
@@ -203,19 +206,18 @@ def test_prefilled_think_is_moved_out_of_the_answer(settings, lm):
     m = meta["metrics"]
     assert m["reasoning_tokens"] >= len(fake_lmstudio.REASONING.split()) and m["content_tokens"] > 0
 
-
-def test_prefilled_think_stays_out_of_the_streamed_answer(settings, lm):
-    lm[1].update(prefill_think=True, delay=0.01)
     jm, _, _ = make(settings)
-    wait(lambda: jm.request("MSFT"), lambda s: s["status"] == "done")
-    jm.request_ai("MSFT")
-    snap = wait(lambda: jm.request_ai("MSFT"), lambda s: s["status"] == "done")
-    assert snap["narrative"]["overview"].startswith("MSFT is") and snap["metrics"]["reasoning_tokens"] > 0
-    jm.shutdown()
+    try:
+        wait(lambda: jm.request("MSFT"), lambda s: s["status"] == "done")
+        jm.request_ai("MSFT")
+        snap = wait(lambda: jm.request_ai("MSFT"), lambda s: s["status"] == "done")
+        assert snap["narrative"]["overview"].startswith("MSFT is") and snap["metrics"]["reasoning_tokens"] > 0
+    finally:
+        jm.shutdown()
 
 
 def test_cancelled_generation_closes_stream(settings, lm):
-    lm[1]["delay"] = 0.01
+    lm[1]["delay"] = 0.005
     calls = {"n": 0}
 
     def cancelled():
@@ -224,11 +226,11 @@ def test_cancelled_generation_closes_stream(settings, lm):
 
     with pytest.raises(L.LLMCancelled):
         L.LocalLLMClient(settings).generate("- MSFT: x", cancelled=cancelled)
-    time.sleep(0.3)
+    wait(lambda: lm[1].get("client_closed_at"), lambda v: v is not None, timeout=3)
     assert lm[1]["sent_chunks"] < 40  # the server stopped streaming once we hung up
 
 
-def test_non_streaming_server_fallback(settings):
+def test_non_streaming_server_fallback():
     class R:
         status_code = 200
         headers = {"Content-Type": "application/json"}
@@ -245,7 +247,7 @@ def test_non_streaming_server_fallback(settings):
     assert content == "🤖: ok" and finish == "stop" and meter.reasoning_tokens == 1
 
 
-def test_think_splitter_implicit_open_tag():
+def test_think_splitter_tags_and_implicit_open():
     sp = L.ThinkSplitter()
     out = [sp.feed(x) for x in ["Okay, weigh", " it.</th", "ink>\n\n🤖: Fine"]]
     assert sp.take_rewind() is True and sp.take_rewind() is False
@@ -255,14 +257,11 @@ def test_think_splitter_implicit_open_tag():
     sp2 = L.ThinkSplitter()
     sp2.feed("<think>a</think>b")
     assert sp2.feed(" c </think> d") == ("", " c </think> d") and not sp2.take_rewind()
-
-
-def test_think_splitter_handles_tags_split_across_chunks():
-    sp = L.ThinkSplitter()
-    out = [sp.feed(x) for x in ["Hi <th", "ink>reason", "ing</thi", "nk> answer", " <"]]
-    out.append(sp.flush())
-    assert "".join(r for r, _ in out) == "reasoning"
-    assert "".join(c for _, c in out) == "Hi  answer <"
+    sp3 = L.ThinkSplitter()
+    out3 = [sp3.feed(x) for x in ["Hi <th", "ink>reason", "ing</thi", "nk> answer", " <"]]
+    out3.append(sp3.flush())
+    assert "".join(r for r, _ in out3) == "reasoning"
+    assert "".join(c for _, c in out3) == "Hi  answer <"
 
 
 def test_stream_meter_ttft_and_rate():
@@ -307,7 +306,7 @@ def test_autoload_sends_ctx(settings, lm):
     assert loads == [{"model": fake_lmstudio.MODEL, "context_length": 65536}]
 
 
-def test_parse_sections_tolerates_small_model_formatting():
+def test_parse_sections_labels_and_formatting():
     raw = ("**$MSFT:**\n**🤖:** Great business.\n\n📊 Reverse 5Y DCF: [the math]\n\n"
            "🐻 \"Stomach Test\" (why it can underperform in the next 5 years): capex risk")
     assert L.parse_sections(raw) == {"overview": "Great business.", "reverse_dcf": "the math",
@@ -315,39 +314,32 @@ def test_parse_sections_tolerates_small_model_formatting():
     assert L.parse_sections("$MSFT:\nJust prose, no labels.")["overview"] == "Just prose, no labels."
     assert L.parse_sections("<think>x</think>🤖: a\n\n🧪 Stomach Test: b")["stomach_test"] == "b"
 
-
-def test_parse_sections_emoji_only_labels_from_real_qwen_output():
     # Qwen3.6 once answered with bare emoji, no "Reverse DCF:" / "Stomach Test:" text and no colons
-    raw = ("🤖 Let's look at the books before we buy the shovel. Caterpillar is a B grade.\n\n"
-           "📊 Caterpillar makes the heavy equipment that digs the world's infrastructure. The math: 11.9% base ROI.\n\n"
-           "🧪 Now let's talk about why your money might sleep poorly for the next five years.")
-    sec = L.parse_sections(raw)
+    bare_emoji = ("🤖 Let's look at the books before we buy the shovel. Caterpillar is a B grade.\n\n"
+                  "📊 Caterpillar makes the heavy equipment that digs the world's infrastructure. The math: 11.9% base ROI.\n\n"
+                  "🧪 Now let's talk about why your money might sleep poorly for the next five years.")
+    sec = L.parse_sections(bare_emoji)
     assert sec["overview"].startswith("Let's look") and sec["reverse_dcf"].startswith("Caterpillar makes")
     assert sec["stomach_test"].startswith("Now let's talk") and L.section_score(sec) == 3
     assert L.parse_sections("🤖: one line with 📊 inside the text")["reverse_dcf"] == ""  # mid-line emoji ≠ label
 
-
-def test_parse_sections_label_words_after_wrong_or_missing_emoji():
-    # qwen3.6-35b-a3b wrote "🧧 Stomach Test:" — the words still mark the section
-    sec = L.parse_sections("🤖: a\n\n📊 Reverse DCF: b\n\n🧧 Stomach Test: c")
-    assert sec == {"overview": "a", "reverse_dcf": "b", "stomach_test": "c"}
-    sec = L.parse_sections("🤖: a\nReverse DCF: b\nStomach Test: c")
-    assert sec == {"overview": "a", "reverse_dcf": "b", "stomach_test": "c"}
+    # wrong or missing emoji: label words still mark the section; mid-line words do not
+    assert L.parse_sections("🤖: a\n\n📊 Reverse DCF: b\n\n🧧 Stomach Test: c") == {
+        "overview": "a", "reverse_dcf": "b", "stomach_test": "c"}
+    assert L.parse_sections("🤖: a\nReverse DCF: b\nStomach Test: c") == {
+        "overview": "a", "reverse_dcf": "b", "stomach_test": "c"}
     assert L.parse_sections("🤖: The Stomach Test: stays mid-line")["stomach_test"] == ""
 
-
-def test_parse_sections_unlabelled_overview_before_labels():
-    # qwen2.5-7b skipped "🤖:" but labelled the rest: the overview used to vanish ("partial reply")
-    text = "$META:\nMeta owns the social graph.\n\n📊 Reverse 5Y DCF: the math\n\n🐻 Stomach test: the bear case"
-    assert L.parse_sections(text) == {"overview": "Meta owns the social graph.", "reverse_dcf": "the math",
-                                      "stomach_test": "the bear case"}
+    # unlabelled overview before labelled sections; labelled overview wins over stray preamble
+    unlabelled = "$META:\nMeta owns the social graph.\n\n📊 Reverse 5Y DCF: the math\n\n🐻 Stomach test: the bear case"
+    assert L.parse_sections(unlabelled) == {"overview": "Meta owns the social graph.", "reverse_dcf": "the math",
+                                            "stomach_test": "the bear case"}
     live = L.parse_sections("Meta owns the social graph.\n\n📊 Rever", partial=True)
     assert live["overview"] == "Meta owns the social graph." and live["reverse_dcf"] == ""
-    # a labelled overview still wins over stray text before it
     assert L.parse_sections("Sure!\n🤖: real overview\n📊 Reverse DCF: b")["overview"] == "real overview"
 
 
-def test_parse_sections_three_unlabelled_paragraphs_in_order():
+def test_parse_sections_unlabelled_paragraphs_and_partial_streaming():
     text = "Walmart runs stores.\n\n-2.7% base ROI requires EPS +9.1%/yr.\n\nThe bear case is the PEG."
     assert L.parse_sections(text) == {"overview": "Walmart runs stores.", "reverse_dcf": "-2.7% base ROI requires EPS +9.1%/yr.",
                                       "stomach_test": "The bear case is the PEG."}
@@ -355,8 +347,6 @@ def test_parse_sections_three_unlabelled_paragraphs_in_order():
     assert L.parse_sections("One.\n\nTwo.", partial=True)["reverse_dcf"] == "Two."  # streaming: in order
     assert L.parse_sections("A.\n\nB.\n\nC.\n\nD.")["reverse_dcf"] == ""
 
-
-def test_parse_sections_partial_hides_half_arrived_label():
     live = L.parse_sections("🤖: Solid compounder.\n\n📊 Rever", partial=True)
     assert live == {"overview": "Solid compounder.", "reverse_dcf": "", "stomach_test": ""}
     for tail in ("\n\n📊", "\n\n🧪 Stomach Test (why it can underperform"):
@@ -386,10 +376,6 @@ def test_portal_messages_static_system_then_terse_data(settings):
     assert "Income grade A+: revenue +18%, op income +18%, G&A +40% RED" in text
     assert "Credit AAA (fortress)" in text and text.endswith("Red flags: none")
     assert len(text) < 750
-
-
-def test_portal_data_reverse_dcf_mentions_the_dividend(settings):
-    data = _analysed(settings)
     data["stats"]["div_yield"] = 2.5
     assert "Reverse DCF: 13.5% base ROI (2.5% of it dividend yield) requires EPS +13.0%/yr for 5 years" \
         in L.portal_data(data)
@@ -473,7 +459,8 @@ def _analysed(settings):
 
 def test_ticker_narrative_end_to_end(settings, lm):
     data = _analysed(settings)
-    out = L.ticker_narrative(L.LocalLLMClient(settings), data)
+    client = L.LocalLLMClient(settings)
+    out = L.ticker_narrative(client, data)
     assert out["status"] == "done" and out["complete"] and out["attempts"] == 1
     n = out["narrative"]
     assert "sleep-well compounder" in n["overview"] and "Reverse" not in n["overview"]
@@ -484,21 +471,13 @@ def test_ticker_narrative_end_to_end(settings, lm):
     assert system == {"role": "system", "content": L.PORTAL_SYSTEM} and user["role"] == "user"
     assert "SENTIMENT" not in user["content"] and "Income grade A+" in user["content"] and "6M edge" in user["content"]
 
-
-def test_sloppy_small_model_is_normalised(settings, lm):
     lm[1]["sloppy"] = True  # **🤖:** markdown-bold labels
-    out = L.ticker_narrative(L.LocalLLMClient(settings), _analysed(settings))
-    assert out["status"] == "done" and out["complete"] and "compounder" in out["narrative"]["overview"]
-    assert "*" not in "".join(out["narrative"].values())
+    sloppy = L.ticker_narrative(client, data)
+    assert sloppy["status"] == "done" and sloppy["complete"] and "compounder" in sloppy["narrative"]["overview"]
+    assert "*" not in "".join(sloppy["narrative"].values())
 
-
-def test_prompt_inputs_none_safe(settings, lm):
-    data = _analysed(settings)
     data["_ai_inputs"].update(g=None, b=None, t=None, e=None)
-    assert L.ticker_narrative(L.LocalLLMClient(settings), data)["status"] == "done"
-
-
-def test_nodata_has_no_ai(settings):
+    assert L.ticker_narrative(client, data)["status"] == "done"
     assert L.ticker_narrative(None, {"_ai_inputs": {"row": None}})["status"] == "error"
 
 
@@ -556,6 +535,7 @@ def test_ai_for_nodata_ticker_unavailable(settings, lm):
 
 
 def test_ai_http_endpoint_and_health(settings, lm):
+    from ui.jobs import AIJob
     jm, _, client = make(settings)
     httpd = PortalServer(("127.0.0.1", 0), make_handler(PortalApp(settings, jobs=jm, llm=client)))
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
@@ -564,20 +544,29 @@ def test_ai_http_endpoint_and_health(settings, lm):
         c = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=10)
         c.request("GET", path)
         r = c.getresponse()
-        b = json.loads(r.read())
+        raw = r.read()
         c.close()
-        return r.status, b
+        return r, json.loads(raw) if raw else None
     try:
-        st, h = get("/api/health")
+        for path, code in [("/api/ticker/MSFT/ai/stream", 404), ("/api/ticker/MSFT/ai/x", 400),
+                           ("/api/ticker/MSFT/stream", 400), ("/api/ticker/MSFT/ai/stream/x", 400)]:
+            assert get(path)[0].status == code, path
+        r, h = get("/api/health")
         assert h["features"]["ai"] is True
         h = wait(lambda: get("/api/health")[1], lambda h: h["ai"].get("available"))
         assert h["ai"]["ctx"] == 65536
         wait(lambda: get("/api/ticker/MSFT")[1], lambda s: s["status"] == "done")
         snap = wait(lambda: get("/api/ticker/MSFT/ai")[1], lambda s: s["status"] == "done")
         assert snap["narrative"]["stomach_test"]
-        st, _ = get("/api/ticker/MSFT/ai?refresh=1")
-        assert st == 200
+        r, _ = get("/api/ticker/MSFT/ai?refresh=1")
+        assert r.status == 200
+        # SSE over the stream cap returns 429 with Retry-After
+        jm.max_ai_streams = 0
+        jm._ai_inflight["AAPL"] = AIJob("AAPL", {}, jm._clock())
+        r, body = get("/api/ticker/AAPL/ai/stream")
+        assert r.status == 429 and r.getheader("Retry-After") and "streams" in body["error"]
     finally:
+        jm._ai_inflight.clear()
         httpd.shutdown()
         httpd.server_close()
         jm.shutdown()
@@ -601,29 +590,21 @@ class ScriptedClient:
                       "metrics": {"tokens": 10}}
 
 
-def test_length_finish_retries_with_double_budget(settings):
+def test_ticker_narrative_retry_and_partial_handling(settings):
+    data = _analysed(settings)
     c = ScriptedClient(["", fake_lmstudio.canned_reply("- MSFT: x")], finish="length")
-    out = L.ticker_narrative(c, _analysed(settings))
+    out = L.ticker_narrative(c, data)
     assert c.calls == [None, 8192] and out["status"] == "done" and out["attempts"] == 2
 
-
-def test_partial_kept_when_retry_errors(settings):
     partial = "📊 Reverse DCF: only the math"  # truncated after one section
-    c = ScriptedClient([partial, L.LLMError("timed out")], finish="length")
-    out = L.ticker_narrative(c, _analysed(settings))
-    assert out["status"] == "done" and out["complete"] is False
-    assert out["narrative"]["reverse_dcf"] == "only the math"
+    out = L.ticker_narrative(ScriptedClient([partial, L.LLMError("timed out")], finish="length"), data)
+    assert out["status"] == "done" and out["complete"] is False and out["narrative"]["reverse_dcf"] == "only the math"
 
-
-def test_usable_partial_is_not_retried(settings):
-    c = ScriptedClient(["🤖: short but fine"])
-    out = L.ticker_narrative(c, _analysed(settings))
+    out = L.ticker_narrative(ScriptedClient(["🤖: short but fine"]), data)
     assert out["status"] == "done" and out["attempts"] == 1 and out["complete"] is False
 
-
-def test_first_attempt_error_propagates(settings):
     with pytest.raises(L.LLMError):
-        L.ticker_narrative(ScriptedClient([L.LLMError("boom")]), _analysed(settings))
+        L.ticker_narrative(ScriptedClient([L.LLMError("boom")]), data)
 
 
 def test_health_probe_never_blocks(settings):
@@ -637,13 +618,6 @@ def test_health_probe_never_blocks(settings):
     st = c.status(block=False)
     assert time.time() - t0 < 0.5 and st.get("checking") is True and st["available"] is False
     sink.close()
-
-
-def test_configured_model_missing_without_native_api(settings, lm, monkeypatch):
-    settings.llm_model = "ghost-model"
-    c = L.LocalLLMClient(settings)
-    monkeypatch.setattr(c, "_native_models", lambda: [])
-    assert c.status()["available"] is False
 
 
 def test_server_without_lmstudio_api_is_probed_once(settings, lm):
@@ -706,12 +680,6 @@ def test_cache_llm_client_has_its_own_endpoint_and_primes(settings, lm):
     assert chats[0]["reasoning_effort"] == "xhigh" and chats[1]["reasoning_effort"] == "xhigh"
     assert chats[1]["messages"][-1]["content"] and meta["reasoning"] == "xhigh"
     assert settings.llm_base_url == "http://127.0.0.1:9"  # the portal's own settings untouched
-
-
-def test_jit_warning_when_not_loaded(settings, lm):
-    lm[1]["state"] = "not-loaded"
-    st = L.LocalLLMClient(settings).status()
-    assert st["available"] and st["ctx_loaded"] is None and "JIT" in st["warning"]
 
 
 def test_refresh_during_ai_keeps_the_finished_overview_for_the_day(settings, lm):
@@ -846,46 +814,34 @@ def test_sse_first_attempt_is_not_a_reset_but_a_retry_is(settings):
     assert [e for e, _ in gen][-1] == "done"
 
 
-def test_sse_404_without_job_and_bad_paths(settings, lm):
-    jm, _, client = make(settings)
-    httpd = PortalServer(("127.0.0.1", 0), make_handler(PortalApp(settings, jobs=jm, llm=client)))
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+def test_json_poll_exposes_partial_text_while_running(settings, lm):
+    lm[1]["delay"] = 0.02
+    jm, _, _ = make(settings)
     try:
-        for path, code in [("/api/ticker/MSFT/ai/stream", 404), ("/api/ticker/MSFT/ai/x", 400),
-                           ("/api/ticker/MSFT/stream", 400), ("/api/ticker/MSFT/ai/stream/x", 400)]:
-            c = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=5)
-            c.request("GET", path)
-            assert c.getresponse().status == code, path
-            c.close()
+        wait(lambda: jm.request("MSFT"), lambda s: s["status"] == "done")
+        jm.request_ai("MSFT")
+        snap = wait(lambda: jm.request_ai("MSFT"),
+                    lambda s: s["status"] == "running" and ((s.get("live") or {}).get("sections") or {}).get("overview"))
+        assert snap["live"]["phase"] == "writing" and snap["live"]["metrics"]["ttft_s"] is not None
+        lm[1]["delay"] = 0  # release remaining chunks immediately
+        assert wait(lambda: jm.request_ai("MSFT"), lambda s: s["status"] == "done")["complete"] is True
     finally:
-        httpd.shutdown()
-        httpd.server_close()
         jm.shutdown()
 
 
-def test_json_poll_exposes_partial_text_while_running(settings, lm):
+def test_ai_watchdog_cancels_the_llm_stream(settings, lm):
     lm[1]["delay"] = 0.03
     jm, _, _ = make(settings)
-    wait(lambda: jm.request("MSFT"), lambda s: s["status"] == "done")
-    jm.request_ai("MSFT")
-    snap = wait(lambda: jm.request_ai("MSFT"),
-                lambda s: s["status"] == "running" and ((s.get("live") or {}).get("sections") or {}).get("overview"))
-    assert snap["live"]["phase"] == "writing" and snap["live"]["metrics"]["ttft_s"] is not None
-    assert wait(lambda: jm.request_ai("MSFT"), lambda s: s["status"] == "done")["complete"] is True
-    jm.shutdown()
-
-
-def test_ai_watchdog_cancels_the_llm_stream(settings, lm):
-    lm[1]["delay"] = 0.05
-    jm, _, _ = make(settings)
-    jm.ai_deadline = 0.6
-    wait(lambda: jm.request("MSFT"), lambda s: s["status"] == "done")
-    jm.request_ai("MSFT")
-    snap = wait(lambda: jm.request_ai("MSFT"), lambda s: s["status"] == "error")
-    assert "timed out" in snap["error"]
-    wait(lambda: lm[1].get("client_closed_at"), lambda v: v is not None, timeout=5)
-    assert lm[1]["client_closed_at"] < 60  # generation stopped early instead of running to the end
-    jm.shutdown()
+    jm.ai_deadline = 0.3
+    try:
+        wait(lambda: jm.request("MSFT"), lambda s: s["status"] == "done")
+        jm.request_ai("MSFT")
+        snap = wait(lambda: jm.request_ai("MSFT"), lambda s: s["status"] == "error")
+        assert "timed out" in snap["error"]
+        wait(lambda: lm[1].get("client_closed_at"), lambda v: v is not None, timeout=5)
+        assert lm[1]["client_closed_at"] < 60  # generation stopped early instead of running to the end
+    finally:
+        jm.shutdown()
 
 
 @pytest.fixture(autouse=True)
@@ -921,23 +877,3 @@ def test_ai_streams_are_capped_per_visitor_and_in_total(settings):
     jm.max_ai_streams = 0
     replay = jm.ai_events("MSFT", client="a")  # a finished overview replays at once: not counted
     assert [e for e, _ in replay] == ["snapshot", "done"]
-
-
-def test_ai_stream_over_the_cap_is_a_429(settings, lm):
-    from ui.jobs import AIJob
-    jm, _, client = make(settings)
-    jm.max_ai_streams = 0
-    jm._ai_inflight["MSFT"] = AIJob("MSFT", {}, jm._clock())
-    httpd = PortalServer(("127.0.0.1", 0), make_handler(PortalApp(settings, jobs=jm, llm=client)))
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    try:
-        c = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=5)
-        c.request("GET", "/api/ticker/MSFT/ai/stream")
-        r = c.getresponse()
-        assert r.status == 429 and r.getheader("Retry-After") and "streams" in json.loads(r.read())["error"]
-        c.close()
-    finally:
-        jm._ai_inflight.clear()
-        httpd.shutdown()
-        httpd.server_close()
-        jm.shutdown()

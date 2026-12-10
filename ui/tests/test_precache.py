@@ -16,12 +16,20 @@ from ui.tests import fake_lmstudio, fakes
 NOW = time.time()
 
 
-@pytest.fixture
-def lm():
+@pytest.fixture(scope="module")
+def _lm_server():
     httpd, state = fake_lmstudio.serve(state={"delay": 0.0})
     yield f"http://127.0.0.1:{httpd.server_address[1]}", state
     httpd.shutdown()
     httpd.server_close()
+
+
+@pytest.fixture
+def lm(_lm_server):
+    url, state = _lm_server
+    state.clear()
+    state["delay"] = 0.0
+    return url, state
 
 
 @pytest.fixture
@@ -46,13 +54,21 @@ def seed(rec, counts, status="done", ts=NOW - 3600):
     rec.flush(final=True)
 
 
-@pytest.fixture
-def night():
+@pytest.fixture(scope="module")
+def _night_server():
     """The pre-cache's own model (--cache-llm-url), e.g. Flash-Next on the switchboard's port 8002."""
     httpd, state = fake_lmstudio.serve(state={"delay": 0.0})
     yield f"http://127.0.0.1:{httpd.server_address[1]}", state
     httpd.shutdown()
     httpd.server_close()
+
+
+@pytest.fixture
+def night(_night_server):
+    url, state = _night_server
+    state.clear()
+    state["delay"] = 0.0
+    return url, state
 
 
 def make(settings, rec, ai=True, cache=False):
@@ -78,7 +94,7 @@ def test_top_tickers(rec):
 
 
 def test_run_is_sequential_with_ai_and_off_the_books(settings, rec, lm):
-    seed(rec, {"NVDA": 3, "AMD": 2, "TSM": 1})
+    seed(rec, {"NVDA": 3, "AMD": 2})
     before = rec.summary(30)
     jm = make(settings, rec)
     seen = []
@@ -92,27 +108,30 @@ def test_run_is_sequential_with_ai_and_off_the_books(settings, rec, lm):
     jm.warm = checked
     try:
         out = Precacher(jm, rec, count=100, parallel=1).run()
-        assert seen == ["NVDA", "AMD", "TSM"]
-        assert out["tickers"] == 3 and out["analysed"] == 3 and out["ai"] == 3
+        assert seen == ["NVDA", "AMD"]
+        assert out["tickers"] == 2 and out["analysed"] == 2 and out["ai"] == 2 and "online_warm" not in out
+        assert sum(r["messages"][-1]["content"] == "" for r in chats(lm[1])) == 1  # just the overview's own prime
         for sym in seen:
             entry = jm.lookup(sym)
             assert entry["status"] == "done" and entry["ai"]["status"] == "done"
         rec.flush(final=True)
         after = rec.summary(30)
-        assert after["tickers"]["total"] == before["tickers"]["total"] == 6  # not a visitor's lookup
+        assert after["tickers"]["total"] == before["tickers"]["total"] == 5  # not a visitor's lookup
         assert after["ai"]["n"] == 0                                         # nor a visitor's AI overview
         again = Precacher(jm, rec, count=100, parallel=1).run()              # already cached: nothing re-run
-        assert again["outcomes"] == {"cached": 3} and again["ai"] == 3
+        assert again["outcomes"] == {"cached": 2} and again["ai"] == 2
     finally:
         jm.shutdown()
 
 
-def test_run_parallel_warms_four_tickers_concurrently_and_primes_once(settings, rec, lm, night):
-    """Default 4-way pre-cache runs up to 4 CacheLLMClient overviews at once and primes the system prompt only once."""
-    seed(rec, {"NVDA": 5, "AMD": 4, "TSM": 3, "MU": 2, "AVGO": 1})
+def test_run_parallel_cache_llm_primes_once_then_re_primes_online(settings, rec, lm, night):
+    """Default 4-way pre-cache runs up to 4 CacheLLMClient overviews at once at cache_llm_reasoning (default xhigh),
+    primes its system prompt once, then re-primes the online model while visitors stay on the online model."""
+    from ui.server import PortalApp
+    seed(rec, {"NVDA": 4, "AMD": 3, "TSM": 2, "MU": 1})
     settings.cache_llm_base_url, settings.cache_llm_model = night[0], ""
     settings.precache_parallel = 4
-    night[1]["delay"] = 0.004  # slow enough that all 4 streams overlap in flight
+    night[1]["delay"] = 0.002  # slow enough that concurrent streams overlap in flight
     jm = JobManager(settings, analyzer=TickerAnalyzer(settings, backends=fakes.backends(engine=fakes.AnyEngine)),
                     store=DayStore(), deadline=30, workers=4, stats=rec,
                     llm=L.LocalLLMClient(settings), cache_llm=L.CacheLLMClient(settings))
@@ -133,39 +152,21 @@ def test_run_parallel_warms_four_tickers_concurrently_and_primes_once(settings, 
     try:
         assert jm.cache_workers == 4
         out = Precacher(jm, rec, count=100).run()
-        assert out["tickers"] == 5 and out["analysed"] == 5 and out["ai"] == 5
+        assert out["tickers"] == 4 and out["analysed"] == 4 and out["ai"] == 4 and out["online_warm"]["ok"]
         assert peak[0] >= 2  # concurrent execution (up to 4 streams)
-        night_chats = chats(night[1])
-        primes = [r for r in night_chats if r["messages"][-1]["content"] == ""]
-        assert len(primes) == 1 and primes[0]["reasoning_effort"] == "xhigh"
-        assert len(night_chats) == 6 and all(r["reasoning_effort"] == "xhigh" for r in night_chats)
-    finally:
-        jm.shutdown()
-
-
-def test_overviews_by_the_cache_llm_then_the_online_model_is_primed(settings, rec, lm, night):
-    """--cache-llm-url writes the night's overviews at cache_llm_reasoning (default xhigh) outside the online model's
-    minute; then the online model is primed again. Visitors' overviews stay on the online model."""
-    from ui.server import PortalApp
-    seed(rec, {"NVDA": 2, "AMD": 1})
-    settings.cache_llm_base_url, settings.cache_llm_model = night[0], ""
-    jm = make(settings, rec, cache=True)
-    try:
-        out = Precacher(jm, rec, count=100).run()
-        assert out["analysed"] == 2 and out["ai"] == 2 and out["online_warm"]["ok"]
         assert [jm.lookup(s)["ai"]["backend"] for s in ("NVDA", "AMD")] == ["cache", "cache"]
         assert [jm.lookup(s)["ai"]["reasoning"] for s in ("NVDA", "AMD")] == ["xhigh", "xhigh"]
         night_chats = chats(night[1])
-        assert len(night_chats) == 3 and night_chats[0]["messages"][-1]["content"] == ""  # primed once for Splash
-        assert all(r["reasoning_effort"] == "xhigh" for r in night_chats)
-        assert all(r["messages"][-1]["content"] for r in night_chats[1:])
+        primes = [r for r in night_chats if r["messages"][-1]["content"] == ""]
+        assert len(primes) == 1 and primes[0]["reasoning_effort"] == "xhigh"
+        assert len(night_chats) == 5 and all(r["reasoning_effort"] == "xhigh" for r in night_chats)
         day = chats(lm[1])
-        assert len(day) == 1 and day[0]["messages"][-1]["content"] == "" and day[0]["max_tokens"] == 1  # the prime
+        assert len(day) == 1 and day[0]["messages"][-1]["content"] == "" and day[0]["max_tokens"] == 1
         assert day[0]["reasoning_effort"] == "low"
         q = jm.inference.status()
-        assert q["since_start"] == {"cache": 2} and q["local_last_min"] == 0
-        assert jm.warm("MU", ai=False) == ("done", None)
-        assert jm.request_ai("MU")["backend"] == "local"  # a visitor at night: the online model
+        assert q["since_start"] == {"cache": 4} and q["local_last_min"] == 0
+        assert jm.warm("AVGO", ai=False) == ("done", None)
+        assert jm.request_ai("AVGO")["backend"] == "local"  # a visitor at night: the online model
         health = PortalApp(settings, jobs=jm, llm=jm.llm).health()
         assert health["ai"]["cache_llm"]["reasoning"] == "xhigh"
         assert "cache_llm" not in PortalApp._public_health(health)["ai"]
@@ -184,32 +185,14 @@ def test_cache_llm_down_falls_back_to_the_online_model(settings, rec, lm):
         jm.shutdown()
 
 
-def test_no_cache_llm_no_extra_prime(settings, rec, lm):
-    seed(rec, {"NVDA": 1})
-    jm = make(settings, rec)
-    try:
-        out = Precacher(jm, rec, count=100).run()
-        assert out["ai"] == 1 and "online_warm" not in out
-        assert sum(r["messages"][-1]["content"] == "" for r in chats(lm[1])) == 1  # just the overview's own prime
-    finally:
-        jm.shutdown()
-
-
-def test_without_ai(settings, rec):
-    seed(rec, {"NVDA": 2, "AMD": 1})
-    jm = make(settings, rec, ai=False)
-    try:
-        assert jm.warm("NVDA", ai=True) == ("done", None)
-        out = Precacher(jm, rec, count=1).run()
-        assert out["tickers"] == 1 and out["outcomes"] == {"cached": 1} and out["ai"] is None
-    finally:
-        jm.shutdown()
-
-
-def test_no_stats_yet(settings, rec):
+def test_without_ai_and_empty_stats(settings, rec):
     jm = make(settings, rec, ai=False)
     try:
         assert Precacher(jm, rec).run()["tickers"] == 0
+        seed(rec, {"NVDA": 2, "AMD": 1})
+        assert jm.warm("NVDA", ai=True) == ("done", None)
+        out = Precacher(jm, rec, count=1).run()
+        assert out["tickers"] == 1 and out["outcomes"] == {"cached": 1} and out["ai"] is None
     finally:
         jm.shutdown()
 
