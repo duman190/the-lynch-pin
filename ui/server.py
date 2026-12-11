@@ -10,8 +10,10 @@ No authentication: --lan exposes the portal to every device on your LAN (peer-IP
 Host-header checks refuse anything outside loopback / private / link-local ranges).
 """
 import argparse
+import collections
 import datetime
 import email.utils
+import gzip
 import hashlib
 import json
 import math
@@ -53,6 +55,24 @@ LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 STATIC_FILE_RE = re.compile(r"^(?:[a-z0-9_\-]+/)?[A-Za-z0-9_\-]+\.(?:html|css|js|png|jpg|jpeg|webp|svg|webmanifest|ico)$")
 # A page's "/static/NAME.js" / ".css" references, versioned as the page is served (see send_page)
 ASSET_REF_RE = re.compile(r'(["\'])/static/([A-Za-z0-9_\-]+\.(?:js|css))\1')
+# Feature scripts/styles loaded on demand via LynchLazy (still versioned in #boot JSON for cache busting)
+LAZY_ASSETS = {
+    "tv_css": "tradingview.css",
+    "tv_js": "tradingview.js",
+    "dcf_js": "dcf.js",
+    "backtest_js": "backtest.js",
+    "track_js": "track.js",
+    "portfolio_js": "portfolio.js",
+}
+_COMPRESSIBLE_TOKENS = ("javascript", "json", "svg+xml")
+_STATIC_CACHE_MAX = 128
+_STATIC_CACHE_MAX_BYTES = 2 * 1024 * 1024
+_PAGE_CACHE_MAX = 32
+_GZIP_MIN_BYTES = 512
+
+
+def _is_compressible(ctype):
+    return ctype.startswith("text/") or any(tok in ctype for tok in _COMPRESSIBLE_TOKENS)
 
 SECURITY_HEADERS = {
     "X-Content-Type-Options": "nosniff",
@@ -227,6 +247,74 @@ def make_handler(app):
     # --public: the visitor reaches the tunnel over HTTPS, so browsers are told to stay on HTTPS
     security_headers = dict(SECURITY_HEADERS, **({"Strict-Transport-Security": "max-age=31536000"} if app.public else {}))
 
+    # Per-server in-memory caches: avoid disk reads, os.stat storms, regex passes, and repeat gzip CPU work.
+    cache_lock = threading.Lock()
+    file_cache = collections.OrderedDict()  # path -> (mtime_ns, size, raw, gz, etag, last_mod, ctype)
+    page_tpl_cache = {}                     # name -> (html_mtime_ns, checked_mono, versioned_html, asset_vers)
+    page_resp_cache = collections.OrderedDict()  # (name, tpl_sig, head, boot_bytes) -> (raw, gz, etag)
+
+    def _get_cached_file(path):
+        st = os.stat(path)
+        sig = (st.st_mtime_ns, st.st_size)
+        with cache_lock:
+            entry = file_cache.get(path)
+            if entry is not None and entry[0] == sig[0] and entry[1] == sig[1]:
+                file_cache.move_to_end(path)
+                return entry
+        with open(path, "rb") as f:
+            raw = f.read()
+        etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
+        last_mod = email.utils.formatdate(st.st_mtime, usegmt=True)
+        ctype = mimetypes.guess_type(path)[0] or "application/octet-stream"
+        if ctype.startswith("text/") or ctype.endswith(("javascript", "json")):
+            ctype += "; charset=utf-8"
+        gz = None
+        if _is_compressible(ctype) and len(raw) >= _GZIP_MIN_BYTES:
+            cand = gzip.compress(raw, compresslevel=6)
+            if len(cand) < len(raw):
+                gz = cand
+        entry = (st.st_mtime_ns, st.st_size, raw, gz, etag, last_mod, ctype)
+        if st.st_size <= _STATIC_CACHE_MAX_BYTES:
+            with cache_lock:
+                file_cache[path] = entry
+                file_cache.move_to_end(path)
+                while len(file_cache) > _STATIC_CACHE_MAX:
+                    file_cache.popitem(last=False)
+        return entry
+
+    def _get_page_template(name):
+        """Return (versioned_html, asset_versions, tpl_sig) with a short stat TTL to avoid per-request disk I/O."""
+        full = os.path.join(settings.static_dir, name)
+        now = time.monotonic()
+        with cache_lock:
+            hit = page_tpl_cache.get(name)
+            if hit is not None and now - hit[1] < 0.5:
+                return hit[2], hit[3], hit[4]
+        st = os.stat(full)
+        with open(full, encoding="utf-8") as f:
+            html = f.read()
+        asset_vers = {}
+
+        def _ver(fname):
+            if fname not in asset_vers:
+                try:
+                    asset_vers[fname] = format(os.stat(os.path.join(settings.static_dir, fname)).st_mtime_ns, "x")
+                except OSError:
+                    asset_vers[fname] = ""
+            return asset_vers[fname]
+
+        def versioned(m):
+            v = _ver(m.group(2))
+            return f"{m.group(1)}/static/{m.group(2)}?v={v}{m.group(1)}" if v else m.group(0)
+
+        v_html = ASSET_REF_RE.sub(versioned, html)
+        for fname in LAZY_ASSETS.values():
+            _ver(fname)
+        tpl_sig = (st.st_mtime_ns, tuple(sorted(asset_vers.items())))
+        with cache_lock:
+            page_tpl_cache[name] = (st.st_mtime_ns, now, v_html, asset_vers, tpl_sig)
+        return v_html, asset_vers, tpl_sig
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         server_version = "LynchPinPortal/1.0"
@@ -329,12 +417,27 @@ def make_handler(app):
             ip = self.client_addr()
             return ip if isinstance(ip, str) else netguard.visitor_key(ip)
 
-        def _send(self, status, body, ctype, cache="no-store", extra=None):
+        def _wants_gzip(self):
+            return "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+
+        def _send(self, status, body, ctype, cache="no-store", extra=None, pre_gz=None):
+            hdrs = dict(security_headers, **(extra or {}))  # extra overrides a default
+            if "Content-Encoding" not in hdrs and _is_compressible(ctype) and (pre_gz is not None or len(body) >= _GZIP_MIN_BYTES):
+                vary = hdrs.get("Vary")
+                if not vary:
+                    hdrs["Vary"] = "Accept-Encoding"
+                elif "accept-encoding" not in vary.lower():
+                    hdrs["Vary"] = f"{vary}, Accept-Encoding"
+                if self._wants_gzip():
+                    gz = pre_gz if pre_gz is not None else gzip.compress(body, compresslevel=5)
+                    if len(gz) < len(body):
+                        body = gz
+                        hdrs["Content-Encoding"] = "gzip"
             self.send_response(status)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", cache)
-            for k, v in dict(security_headers, **(extra or {})).items():  # extra overrides a default
+            for k, v in hdrs.items():
                 self.send_header(k, v)
             if self._body:  # tell the tunnel not to reuse this connection (see _begin)
                 self.send_header("Connection", "close")
@@ -349,13 +452,14 @@ def make_handler(app):
             self.send_json({"error": message, "status": int(status)}, status)
 
         def send_file(self, path, cache):
-            """Serve a file with ETag / Last-Modified validators (304 on a match)."""
+            """Serve a file with ETag / Last-Modified validators (304 on a match), RAM cache, and gzip."""
             try:
-                st = os.stat(path)
+                mtime_ns, size, raw, gz, etag, last_mod, ctype = _get_cached_file(path)
             except OSError:
                 return self.send_error_json(HTTPStatus.NOT_FOUND, "not found")
-            etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
-            validators = {"ETag": etag, "Last-Modified": email.utils.formatdate(st.st_mtime, usegmt=True)}
+            validators = {"ETag": etag, "Last-Modified": last_mod}
+            if _is_compressible(ctype) and (gz is not None or size >= _GZIP_MIN_BYTES):
+                validators["Vary"] = "Accept-Encoding"
             inm = self.headers.get("If-None-Match")
             ims = self.headers.get("If-Modified-Since")
             fresh = False
@@ -363,20 +467,12 @@ def make_handler(app):
                 fresh = etag in [t.strip() for t in inm.split(",")] or inm.strip() == "*"
             elif ims:
                 try:
-                    fresh = int(st.st_mtime) <= email.utils.parsedate_to_datetime(ims).timestamp()
+                    fresh = int(mtime_ns // 1_000_000_000) <= email.utils.parsedate_to_datetime(ims).timestamp()
                 except (TypeError, ValueError, IndexError, OverflowError):
                     fresh = False
             if fresh:
                 return self._send_not_modified(cache, validators)
-            try:
-                with open(path, "rb") as f:
-                    body = f.read()
-            except OSError:
-                return self.send_error_json(HTTPStatus.NOT_FOUND, "not found")
-            ctype = mimetypes.guess_type(path)[0] or "application/octet-stream"
-            if ctype.startswith("text/") or ctype.endswith(("javascript", "json")):
-                ctype += "; charset=utf-8"
-            self._send(HTTPStatus.OK, body, ctype, cache=cache, extra=validators)
+            self._send(HTTPStatus.OK, raw, ctype, cache=cache, extra=validators, pre_gz=gz)
 
         def _send_not_modified(self, cache, validators):
             self.send_response(HTTPStatus.NOT_MODIFIED)
@@ -388,32 +484,84 @@ def make_handler(app):
                 self.send_header(k, v)
             self.end_headers()
 
-        def send_page(self, name, head=""):
+        def _boot_payload(self, query, asset_vers):
+            """Stable, non-blocking initial page state embedded in index.html (<script type="application/json">)
+            so the browser boots immediately without waiting on /api/health, /api/scans, /api/socials,
+            /api/valuation or /api/popular. Excludes volatile timers (uptime_s) so 304 ETags stay stable."""
+            assets = {
+                k: (f"/static/{fname}?v={asset_vers[fname]}" if asset_vers.get(fname) else f"/static/{fname}")
+                for k, fname in LAZY_ASSETS.items()
+            }
+            payload = {
+                "features": {
+                    "search": app.jobs is not None, "ai": app.llm is not None, "scans": True,
+                    "edge": bool(settings.edge),
+                    "refresh": app.jobs is not None and app.jobs.allow_refresh,
+                    "valuation": app.valuation is not None, "tv": app.tv is not None,
+                    "popular": app.stats is not None,
+                },
+                "verbose": bool(settings.verbose),
+                "benchmark": settings.benchmark,
+                "assets": assets,
+            }
+            if not (query.get("t") or query.get("pf") or query.get("scan")):
+                if app.socials is not None:
+                    socials = app.socials.snapshot()
+                else:
+                    from ui.socials import HANDLE
+                    socials = {"handle": HANDLE, "x": [], "refreshing": False}
+                payload["home"] = {
+                    "scans": app.scans.summaries(),
+                    "socials": socials,
+                    "valuation": app.valuation.snapshot() if app.valuation is not None else {"enabled": False},
+                    "popular": app.popular() if app.stats is not None else {"enabled": False},
+                }
+            return payload
+
+        def send_page(self, name, head="", query=None):
             """An HTML page of static_dir whose /static/*.js and *.css references carry ?v=<that file's version>.
             Through the tunnel, Cloudflare's Browser Cache TTL turns the scripts' no-cache into max-age=14400,
             so a browser could run a script 4 hours old; the page itself passes through uncached (no-cache)
             and names the current file. Its ETag is the served bytes', so a 304 still means the same page."""
             try:
-                with open(os.path.join(settings.static_dir, name), encoding="utf-8") as f:
-                    html = f.read()
+                v_html, asset_vers, tpl_sig = _get_page_template(name)
             except OSError:
                 return self.send_error_json(HTTPStatus.NOT_FOUND, "not found")
 
-            def versioned(m):
-                try:
-                    v = os.stat(os.path.join(settings.static_dir, m.group(2))).st_mtime_ns
-                except OSError:
-                    return m.group(0)
-                return f"{m.group(1)}/static/{m.group(2)}?v={v:x}{m.group(1)}"
+            boot_bytes = b""
+            if name == "index.html" and query is not None:
+                boot_bytes = to_json(self._boot_payload(query, asset_vers)).replace(b"</", b"<\\/")
 
-            if head:  # per-URL tags (link preview cards) at the end of <head>
-                html = html.replace("</head>", head + "</head>", 1)
-            body = ASSET_REF_RE.sub(versioned, html).encode("utf-8")
-            validators = {"ETag": f'"{hashlib.sha1(body).hexdigest()[:20]}"'}
+            resp_key = (name, tpl_sig, head, boot_bytes)
+            with cache_lock:
+                cached = page_resp_cache.get(resp_key)
+                if cached is not None:
+                    page_resp_cache.move_to_end(resp_key)
+            if cached is None:
+                html = v_html
+                inject = head
+                if boot_bytes:
+                    inject += '<script id="boot" type="application/json">' + boot_bytes.decode("utf-8") + "</script>"
+                if inject:  # per-URL tags (link preview cards) + boot JSON at the end of <head>
+                    html = html.replace("</head>", inject + "</head>", 1)
+                body = html.encode("utf-8")
+                gz = gzip.compress(body, compresslevel=6)
+                if len(gz) >= len(body):
+                    gz = None
+                etag = f'"{hashlib.sha1(body).hexdigest()[:20]}"'
+                cached = (body, gz, etag)
+                with cache_lock:
+                    page_resp_cache[resp_key] = cached
+                    page_resp_cache.move_to_end(resp_key)
+                    while len(page_resp_cache) > _PAGE_CACHE_MAX:
+                        page_resp_cache.popitem(last=False)
+
+            body, gz, etag = cached
+            validators = {"ETag": etag, "Vary": "Accept-Encoding"}
             inm = self.headers.get("If-None-Match")
-            if inm is not None and (validators["ETag"] in [t.strip() for t in inm.split(",")] or inm.strip() == "*"):
+            if inm is not None and (etag in [t.strip() for t in inm.split(",")] or inm.strip() == "*"):
                 return self._send_not_modified("no-cache", validators)
-            self._send(HTTPStatus.OK, body, "text/html; charset=utf-8", cache="no-cache", extra=validators)
+            self._send(HTTPStatus.OK, body, "text/html; charset=utf-8", cache="no-cache", extra=validators, pre_gz=gz)
 
         def _refuse(self, message, hint, reason=None):
             self._reason = reason
@@ -499,7 +647,7 @@ def make_handler(app):
         # ── routes ───────────────────────────────────────────────────────────────
         def route(self, path, query):
             if path in ("/", "/index.html"):
-                return self.send_page("index.html", head=self.link_meta(query))
+                return self.send_page("index.html", head=self.link_meta(query), query=query)
             if path == "/api/suggest":
                 return self.route_suggest(query)
             if path.startswith("/card/"):
@@ -553,14 +701,27 @@ def make_handler(app):
                 rel = path[len("/static/"):]
                 if not STATIC_FILE_RE.match(rel):
                     return self.send_error_json(HTTPStatus.NOT_FOUND, "not found")
-                # Code/styles change between releases → always revalidate (cheap 304 via ETag);
-                # images are stable and may be cached for a day.
-                cache = "no-cache" if rel.endswith((".js", ".css", ".html", ".webmanifest")) \
-                    else "public, max-age=86400"
-                return self.send_file(os.path.join(settings.static_dir, rel), cache)
+                full = os.path.join(settings.static_dir, rel)
+                # Versioned JS/CSS (?v=<mtime_ns>) are immutable (zero repeat-visit revalidations);
+                # unversioned code/styles revalidate via 304; images cache for a day.
+                if rel.endswith((".js", ".css")):
+                    v = (query.get("v") or [""])[0]
+                    cache = "no-cache"
+                    if v:
+                        try:
+                            if v == format(os.stat(full).st_mtime_ns, "x"):
+                                cache = "public, max-age=31536000, immutable"
+                        except OSError:
+                            pass
+                elif rel.endswith((".html", ".webmanifest")):
+                    cache = "no-cache"
+                else:
+                    cache = "public, max-age=86400"
+                return self.send_file(full, cache)
             if path in ("/manifest.webmanifest", "/favicon.ico"):
-                rel = "manifest.webmanifest" if path.endswith("webmanifest") else "img/favicon.png"
-                return self.send_file(os.path.join(settings.static_dir, rel), "no-cache")
+                if path.endswith("webmanifest"):
+                    return self.send_file(os.path.join(settings.static_dir, "manifest.webmanifest"), "no-cache")
+                return self.send_file(os.path.join(settings.static_dir, "img/favicon.png"), "public, max-age=86400")
             return self.send_error_json(HTTPStatus.NOT_FOUND, "not found")
 
         def route_ticker(self, rest, query):

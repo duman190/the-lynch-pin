@@ -342,3 +342,45 @@ def test_idle_keep_alive_timeouts_are_not_logged(tmp_path, capsys, monkeypatch):
         httpd.server_close()
     err = capsys.readouterr().err
     assert '"GET /api/health HTTP/1.1" 200' in err and "timed out" not in err
+
+
+def test_gzip_compression_and_vary_header(server):
+    """Browsers sending Accept-Encoding: gzip get compressed HTML/CSS/JS; plain clients stay uncompressed."""
+    import gzip
+    for path in ("/", "/static/app.css", "/static/search.js"):
+        r_raw, raw = fetch(server, path, {})
+        r_gz, gz = fetch(server, path, {"Accept-Encoding": "gzip, deflate, br"})
+        assert r_raw.status == 200 and r_gz.status == 200, path
+        assert r_raw.getheader("Content-Encoding") is None, path
+        assert r_gz.getheader("Content-Encoding") == "gzip", path
+        assert "Accept-Encoding" in (r_raw.getheader("Vary") or ""), path
+        assert "Accept-Encoding" in (r_gz.getheader("Vary") or ""), path
+        assert len(gz) < len(raw) * 0.5, (path, len(gz), len(raw))
+        assert gzip.decompress(gz) == raw, path
+
+
+def test_versioned_assets_are_immutable_and_boot_json_embedded(server):
+    """Versioned ?v= assets get immutable caching; unversioned or stale ?v= revalidate. index.html embeds #boot JSON."""
+    import re
+    r, body = get(server, "/")
+    assert r.status == 200
+    m = re.search(rb'<script id="boot" type="application/json">(.*?)</script>', body, re.S)
+    assert m, "expected embedded #boot JSON in index.html"
+    boot = json.loads(m.group(1).decode("utf-8"))
+    assert boot["features"]["scans"] is True and "home" in boot and "scans" in boot["home"]
+    assert set(boot["assets"]) == {"tv_css", "tv_js", "dcf_js", "backtest_js", "track_js", "portfolio_js"}
+    assert all("?v=" in u for u in boot["assets"].values()), boot["assets"]
+
+    # Ticker view skips the home snapshot to keep the HTML lean
+    _, t_body = get(server, "/?t=MSFT")
+    t_boot = json.loads(re.search(rb'<script id="boot" type="application/json">(.*?)</script>', t_body, re.S).group(1))
+    assert "home" not in t_boot and "features" in t_boot
+
+    # Matching ?v= is immutable; stale ?v= and bare URL stay no-cache
+    ver_url = boot["assets"]["dcf_js"]
+    r_imm, _ = get(server, ver_url)
+    assert r_imm.status == 200 and "immutable" in (r_imm.getheader("Cache-Control") or "")
+    r_stale, _ = get(server, "/static/dcf.js?v=000000")
+    assert r_stale.status == 200 and r_stale.getheader("Cache-Control") == "no-cache"
+    r_bare, _ = get(server, "/static/dcf.js")
+    assert r_bare.status == 200 and r_bare.getheader("Cache-Control") == "no-cache"

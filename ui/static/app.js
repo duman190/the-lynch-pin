@@ -173,8 +173,96 @@ function initViews() {
   applyView();
 }
 
-/* ── health / feature chips ──────────────────────────────────────────────── */
-const state = { health: null };
+/* ── health / feature chips & on-demand feature loader ──────────────────── */
+const state = { health: null, boot: null };
+
+function readBoot() {
+  const tag = $("#boot");
+  if (!tag) return null;
+  try { return JSON.parse(tag.textContent || "null"); } catch (_) { return null; }
+}
+
+const LynchLazy = (() => {
+  const loadedCSS = new Map();
+  const loadedJS = new Map();
+  const inited = new Set();
+  const DEFAULTS = {
+    tv_css: "/static/tradingview.css",
+    tv_js: "/static/tradingview.js",
+    dcf_js: "/static/dcf.js",
+    backtest_js: "/static/backtest.js",
+    track_js: "/static/track.js",
+    portfolio_js: "/static/portfolio.js",
+  };
+  const assetUrl = (key) => (state.boot && state.boot.assets && state.boot.assets[key]) || DEFAULTS[key];
+
+  function loadCSS(url) {
+    if (!url) return Promise.resolve();
+    if (!loadedCSS.has(url)) {
+      loadedCSS.set(url, new Promise((resolve, reject) => {
+        const link = document.createElement("link");
+        link.rel = "stylesheet";
+        link.href = url;
+        link.onload = () => resolve();
+        link.onerror = () => { loadedCSS.delete(url); reject(new Error(`Failed to load ${url}`)); };
+        document.head.append(link);
+      }));
+    }
+    return loadedCSS.get(url);
+  }
+
+  function loadScript(url) {
+    if (!url) return Promise.resolve();
+    if (!loadedJS.has(url)) {
+      loadedJS.set(url, new Promise((resolve, reject) => {
+        const s = document.createElement("script");
+        s.src = url;
+        s.async = true;
+        s.onload = () => resolve();
+        s.onerror = () => { loadedJS.delete(url); reject(new Error(`Failed to load ${url}`)); };
+        document.head.append(s);
+      }));
+    }
+    return loadedJS.get(url);
+  }
+
+  function prefetch(name) {
+    if (name === "tv") { loadCSS(assetUrl("tv_css")).catch(() => {}); loadScript(assetUrl("tv_js")).catch(() => {}); }
+    else if (name === "dcf") loadScript(assetUrl("dcf_js")).catch(() => {});
+    else if (name === "track") loadScript(assetUrl("track_js")).catch(() => {});
+    else if (name === "backtest") loadScript(assetUrl("backtest_js")).catch(() => {});
+    else if (name === "portfolio") loadScript(assetUrl("portfolio_js")).catch(() => {});
+  }
+
+  async function ensure(name) {
+    if (name === "tv") {
+      await Promise.all([loadCSS(assetUrl("tv_css")), window.LynchTV ? Promise.resolve() : loadScript(assetUrl("tv_js"))]);
+      if (window.LynchTV && !inited.has("tv")) { inited.add("tv"); window.LynchTV.init(); }
+      return window.LynchTV || null;
+    }
+    if (name === "dcf") {
+      if (!window.LynchDCF) await loadScript(assetUrl("dcf_js"));
+      return window.LynchDCF || null;
+    }
+    if (name === "track") {
+      if (!window.LynchTrack) await loadScript(assetUrl("track_js"));
+      return window.LynchTrack || null;
+    }
+    if (name === "backtest") {
+      if (!window.LynchBacktest) await loadScript(assetUrl("backtest_js"));
+      return window.LynchBacktest || null;
+    }
+    if (name === "portfolio") {
+      if (!window.LynchPortfolio) await loadScript(assetUrl("portfolio_js"));
+      if (window.LynchPortfolio && !inited.has("portfolio")) { inited.add("portfolio"); window.LynchPortfolio.init(state); }
+      return window.LynchPortfolio || null;
+    }
+    return null;
+  }
+
+  return { prefetch, ensure };
+})();
+window.LynchLazy = LynchLazy;
 
 function setChip(id, cls, label, title) {
   const chip = $(id);
@@ -186,48 +274,99 @@ function setChip(id, cls, label, title) {
   if (chip.title !== (title || "")) chip.title = title || "";
 }
 
+function applyHealth(h) {
+  if (!h || !h.features) return h;
+  state.health = h;
+  // without -v the page shows no model name, token counts, thinking setting or cache chip (app.css)
+  document.body.classList.toggle("verbose", !!h.verbose);
+  $("#search-section").hidden = !h.features.search;
+  $("#ai-hint").hidden = !h.features.ai;
+  $("#edge-hint").hidden = !h.features.edge;
+  if (h.features.ai && h.ai) {
+    const ok = h.ai.available;
+    const cls = h.ai.checking ? "busy" : ok ? (h.ai.warning ? "busy" : "on") : "off";
+    const label = !h.verbose ? "AI" : h.ai.checking ? "AI …" : ok ? `AI · ${h.ai.model_short || "local"}` : "AI offline";
+    const tip = !h.verbose ? (h.ai.checking ? "AI: checking…" : ok ? "AI overview: on" : "AI overview: offline")
+      : ok ? `Local model ${h.ai.model} (ctx ${h.ai.ctx}, reasoning ${h.ai.reasoning || "on"})${h.ai.warning ? " — " + h.ai.warning : ""}`
+      : (h.ai.reason || "local model unavailable");
+    setChip("#chip-ai", cls, label, tip);
+    if (h.ai.checking) setTimeout(refreshHealth, 2500);  // background probe finishes shortly
+  }
+  $("#chip-cache").hidden = !h.verbose;
+  if (h.cache && h.verbose) {
+    setChip("#chip-cache", null, h.cache.capacity ? `Cache ${h.cache.size}/${h.cache.capacity}` : `Cache ${h.cache.size}`,
+      `Today's LFU cache (${h.cache.day}): ${h.cache.hits} hits, ${h.cache.misses} misses, ${h.cache.evictions || 0} evictions` +
+      (h.cache.top && h.cache.top.length ? ` · most used: ${h.cache.top.map(([t, f]) => `${t}×${f}`).join(", ")}` : ""));
+  }
+  return h;
+}
+
 async function refreshHealth() {
   try {
-    const h = await getJSON("/api/health");
-    state.health = h;
-    // without -v the page shows no model name, token counts, thinking setting or cache chip (app.css)
-    document.body.classList.toggle("verbose", !!h.verbose);
-    $("#search-section").hidden = !h.features.search;
-    $("#ai-hint").hidden = !h.features.ai;
-    $("#edge-hint").hidden = !h.features.edge;
-    if (h.features.ai && h.ai) {
-      const ok = h.ai.available;
-      const cls = h.ai.checking ? "busy" : ok ? (h.ai.warning ? "busy" : "on") : "off";
-      const label = !h.verbose ? "AI" : h.ai.checking ? "AI …" : ok ? `AI · ${h.ai.model_short || "local"}` : "AI offline";
-      const tip = !h.verbose ? (h.ai.checking ? "AI: checking…" : ok ? "AI overview: on" : "AI overview: offline")
-        : ok ? `Local model ${h.ai.model} (ctx ${h.ai.ctx}, reasoning ${h.ai.reasoning || "on"})${h.ai.warning ? " — " + h.ai.warning : ""}`
-        : (h.ai.reason || "local model unavailable");
-      setChip("#chip-ai", cls, label, tip);
-      if (h.ai.checking) setTimeout(refreshHealth, 2500);  // background probe finishes shortly
-    }
-    $("#chip-cache").hidden = !h.verbose;
-    if (h.cache && h.verbose) {
-      setChip("#chip-cache", null, h.cache.capacity ? `Cache ${h.cache.size}/${h.cache.capacity}` : `Cache ${h.cache.size}`,
-        `Today's LFU cache (${h.cache.day}): ${h.cache.hits} hits, ${h.cache.misses} misses, ${h.cache.evictions || 0} evictions` +
-        (h.cache.top && h.cache.top.length ? ` · most used: ${h.cache.top.map(([t, f]) => `${t}×${f}`).join(", ")}` : ""));
-    }
-    return h;
+    return applyHealth(await getJSON("/api/health"));
   } catch (_) {
     return null;
   }
+}
+
+function hasSavedPortfolioOn() {
+  try {
+    const s = JSON.parse(localStorage.getItem("lynchpin.portfolio.v2") || "null")
+      || JSON.parse(localStorage.getItem("lynchpin.portfolio") || "null");
+    return !!(s && s.on);
+  } catch (_) {
+    return false;
+  }
+}
+
+function initLazyPortfolio() {
+  if (!(state.health && state.health.features && state.health.features.search)) return;
+  if (window.LynchPortfolio) { window.LynchPortfolio.init(state); return; }
+  const sw = $("#pf-switch"), bar = $("#pf-bar");
+  if (sw) sw.hidden = false;
+  if (bar) bar.hidden = false;
+  const loadNow = () => {
+    if (sw) sw.removeEventListener("click", onFirstClick);
+    return LynchLazy.ensure("portfolio");
+  };
+  const onFirstClick = async () => {
+    const mod = await loadNow();
+    if (mod && mod.toggle) mod.toggle();
+  };
+  if (sw) {
+    sw.addEventListener("pointerenter", () => LynchLazy.prefetch("portfolio"), { once: true });
+    sw.addEventListener("click", onFirstClick);
+  }
+  window.addEventListener("popstate", () => { if (currentView() === "portfolio") loadNow(); });
+  if (currentView() === "portfolio" || (currentView() === "home" && hasSavedPortfolioOn())) loadNow();
+}
+
+function initLazyTV() {
+  if (!(state.health && state.health.features && state.health.features.tv)) return;
+  if (window.LynchTV) { window.LynchTV.init(); return; }
+  const check = () => { if (new URLSearchParams(location.search).get("tv")) LynchLazy.ensure("tv").catch(() => {}); };
+  window.addEventListener("popstate", check);
+  check();
 }
 
 document.addEventListener("DOMContentLoaded", async () => {
   trackTopbar();
   initLightbox();
   initViews();
-  await refreshHealth();
+  const boot = readBoot();
+  if (boot && boot.features) {
+    state.boot = boot;
+    applyHealth({ ok: true, verbose: boot.verbose, benchmark: boot.benchmark, features: boot.features });
+  } else {
+    await refreshHealth();
+  }
   if (window.LynchSearch) window.LynchSearch.init(state);
-  if (window.LynchPortfolio) window.LynchPortfolio.init(state);
-  if (window.LynchTV && state.health && state.health.features.tv) window.LynchTV.init();
+  initLazyPortfolio();
+  initLazyTV();
   if (window.LynchScans) window.LynchScans.init(state);
-  if (window.LynchSocials) window.LynchSocials.init();
-  if (window.LynchValuation) window.LynchValuation.init();
-  if (window.LynchPopular) window.LynchPopular.init();
+  if (window.LynchSocials) window.LynchSocials.init(state);
+  if (window.LynchValuation) window.LynchValuation.init(state);
+  if (window.LynchPopular) window.LynchPopular.init(state);
+  if (boot && boot.features) refreshHealth();  // live AI & cache chips load non-blocking in the background
   setInterval(refreshHealth, 30000);
 });

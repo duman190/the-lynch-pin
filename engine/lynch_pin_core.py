@@ -1,10 +1,14 @@
-import yfinance as yf
-import pandas as pd
-import numpy as np
-import warnings
-import time
+import concurrent.futures
 import json
+import os
+import threading
+import time
+import warnings
 from datetime import datetime
+
+import numpy as np
+import pandas as pd
+import yfinance as yf
 from engine.http_session import browser_session
 
 # Silence internal warnings for cleaner logs
@@ -34,6 +38,68 @@ _SEC_HEADERS = {'User-Agent': 'LynchPin/1.0 (contact@example.com)'}
 _SEC_SESSION = browser_session(timeout=15, verify=True)
 _CIK_MAP = None  # Lazy-loaded ticker->CIK map
 _CIK_MAP_LOADED = False
+_CIK_LOCK = threading.Lock()
+_SEC_RATE_LOCK = threading.Lock()
+_LAST_SEC_REQ = 0.0
+
+# Persistent I/O pool: curl_cffi keeps a thread-local Curl handle per thread, so reusing a small
+# fixed pool keeps warm HTTP/2 TLS connections to Yahoo across lookups instead of handshaking per ticker.
+_IO_POOL = None
+_IO_POOL_LOCK = threading.Lock()
+
+
+def _get_io_pool():
+    global _IO_POOL
+    if _IO_POOL is None:
+        with _IO_POOL_LOCK:
+            if _IO_POOL is None:
+                _IO_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="lynch-io")
+    return _IO_POOL
+
+
+def _sec_wait(min_gap=0.12):
+    """Enforce SEC EDGAR's <=10 req/s fair-access limit without sleeping when already idle."""
+    global _LAST_SEC_REQ
+    with _SEC_RATE_LOCK:
+        now = time.monotonic()
+        wait = min_gap - (now - _LAST_SEC_REQ)
+        if wait > 0:
+            time.sleep(wait)
+        _LAST_SEC_REQ = time.monotonic()
+
+
+def seed_cik_map(path):
+    """Pre-load the ticker->CIK map from a local sec_tickers.json cache (list or SEC dict format)
+    so the first lookup skips downloading company_tickers.json (~650ms)."""
+    global _CIK_MAP, _CIK_MAP_LOADED
+    if _CIK_MAP_LOADED or not path or not os.path.isfile(path):
+        return len(_CIK_MAP) if _CIK_MAP else 0
+    try:
+        with open(path, encoding="utf-8") as f:
+            raw = json.load(f)
+        rows = raw.values() if isinstance(raw, dict) else raw if isinstance(raw, list) else ()
+        mapping = {
+            str(r["ticker"]).upper(): str(r["cik_str"]).zfill(10)
+            for r in rows if isinstance(r, dict) and r.get("ticker") and r.get("cik_str") is not None
+        }
+        if not mapping:
+            return 0
+        with _CIK_LOCK:
+            if not _CIK_MAP_LOADED:
+                _CIK_MAP = mapping
+                _CIK_MAP_LOADED = True
+        return len(_CIK_MAP)
+    except Exception:
+        return 0
+
+
+def _is_real_yf_ticker(ticker):
+    """True for a live yfinance.Ticker (never MagicMock or offline test fakes)."""
+    try:
+        from yfinance.data import YfData
+        return isinstance(ticker, yf.Ticker) and isinstance(getattr(ticker, "_data", None), YfData)
+    except Exception:
+        return False
 
 # XBRL tags/units for quarterly series extraction (in priority order)
 _SEC_EPS_TAGS = ['EarningsPerShareDiluted']
@@ -260,12 +326,66 @@ class LynchPinEngine:
         self.symbol = symbol
         # Pass the robust curl_cffi session directly to yfinance
         self.ticker = yf.Ticker(symbol, session=GLOBAL_SESSION)
-        
+        self._prefetch_sec_fut = None
+        self._splits_cache = None
+        self._hist_5y_1mo = None
+        self._prefetch_futs = None
+
+        real_yf = _is_real_yf_ticker(self.ticker)
+        # If the CIK map is already loaded, start fetching SEC companyfacts (separate host) in parallel
+        # with Yahoo's .info. ETFs and unknown symbols are absent from _CIK_MAP so cost 0 extra calls.
+        if real_yf and _CIK_MAP_LOADED:
+            cik = (_CIK_MAP or {}).get(symbol.upper())
+            if cik:
+                self._prefetch_sec_fut = _get_io_pool().submit(self._fetch_companyfacts_raw, cik)
+
         # Primary data fetch - wrapped in try/except for network stability
         try:
-            self.info = self.ticker.info
+            self.info = self._fetch_info_fast() if real_yf else self.ticker.info
         except Exception:
             self.info = {}
+
+        # Seed yfinance's exchange timezone from .info so the first .history() on a brand-new ticker
+        # skips its extra v8/finance/chart?range=1d timezone probe (~100ms).
+        if real_yf and isinstance(self.info, dict):
+            tz = self.info.get("exchangeTimezoneName")
+            if tz and getattr(self.ticker, "_tz", None) is None:
+                self.ticker._tz = tz
+
+    def _fetch_info_fast(self):
+        """Fetch ticker.info with quoteSummary + v7/quote in parallel and skip the unused
+        trailingPegRatio timeseries request (~155ms faster, 1 fewer Yahoo call)."""
+        from yfinance.scrapers.quote import Quote
+        q = getattr(self.ticker, "_quote", None)
+        if not (isinstance(q, Quote) and hasattr(q, "_fetch") and hasattr(q, "_fetch_additional_info")):
+            return self.ticker.info
+        if getattr(q, "_info", None) is not None:
+            return q._info
+        data = getattr(q, "_data", None)
+        if data is not None and getattr(data, "_crumb", None) is None and hasattr(data, "_get_cookie_and_crumb"):
+            try:
+                data._get_cookie_and_crumb()
+            except Exception:
+                pass
+        pool = _get_io_pool()
+        modules = ['financialData', 'quoteType', 'defaultKeyStatistics', 'assetProfile', 'summaryDetail']
+        f_summary = pool.submit(q._fetch, modules)
+        f_quote = pool.submit(q._fetch_additional_info)
+        res_summary = f_summary.result()
+        res_quote = f_quote.result()
+        orig_fetch, orig_add = q._fetch, q._fetch_additional_info
+        try:
+            q._fetch = lambda modules=None: res_summary
+            q._fetch_additional_info = lambda: res_quote
+            q._already_fetched_complementary = True
+            q._fetch_info()
+            info = q._info if isinstance(q._info, dict) else {}
+            if not info and isinstance(res_quote, dict) and "quoteResponse" in res_quote:
+                # Yahoo answered cleanly with no quote (unknown symbol, not an outage): match stock yfinance's sentinel.
+                q._info = info = {"trailingPegRatio": None}
+            return info
+        finally:
+            q._fetch, q._fetch_additional_info = orig_fetch, orig_add
 
     def _fwd_eps(self):
         """Forward EPS the engine works on: NTM consensus (``_ntm_eps``), computed once per engine."""
@@ -286,15 +406,25 @@ class LynchPinEngine:
         """Resolves ticker to SEC CIK via official SEC ticker map."""
         global _CIK_MAP, _CIK_MAP_LOADED
         if not _CIK_MAP_LOADED:
-            try:
-                resp = _SEC_SESSION.get('https://www.sec.gov/files/company_tickers.json',
-                                        headers=_SEC_HEADERS)
-                data = resp.json()
-                _CIK_MAP = {v['ticker'].upper(): str(v['cik_str']).zfill(10) for v in data.values()}
-                _CIK_MAP_LOADED = True
-            except Exception:
-                _CIK_MAP = {}
-        return _CIK_MAP.get(ticker.upper())
+            with _CIK_LOCK:
+                if not _CIK_MAP_LOADED:
+                    try:
+                        _sec_wait()
+                        resp = _SEC_SESSION.get('https://www.sec.gov/files/company_tickers.json',
+                                                headers=_SEC_HEADERS)
+                        data = resp.json()
+                        _CIK_MAP = {v['ticker'].upper(): str(v['cik_str']).zfill(10) for v in data.values()}
+                        _CIK_MAP_LOADED = True
+                    except Exception:
+                        _CIK_MAP = {}
+        return (_CIK_MAP or {}).get(ticker.upper())
+
+    @staticmethod
+    def _fetch_companyfacts_raw(cik):
+        _sec_wait()
+        resp = _SEC_SESSION.get(f'https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json',
+                                headers=_SEC_HEADERS)
+        return resp.json()
 
     def _get_companyfacts(self, cik):
         """Fetches the SEC companyfacts JSON for a CIK, cached per instance
@@ -302,15 +432,122 @@ class LynchPinEngine:
         facts are left on the Ticker, where the income grader, which gets
         only the Ticker, finds them instead of downloading them again."""
         if getattr(self, '_companyfacts_cache', None) is None:
-            time.sleep(0.12)
-            resp = _SEC_SESSION.get(f'https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json',
-                                    headers=_SEC_HEADERS)
-            self._companyfacts_cache = resp.json()
+            fut = getattr(self, '_prefetch_sec_fut', None)
+            self._prefetch_sec_fut = None
+            if fut is not None:
+                self._companyfacts_cache = fut.result()
+            else:
+                self._companyfacts_cache = self._fetch_companyfacts_raw(cik)
             try:
                 self.ticker._lynch_sec_gaap = self._companyfacts_cache['facts']['us-gaap']
             except (KeyError, TypeError, AttributeError):
                 pass
         return self._companyfacts_cache
+
+    def finish_sec_prefetch(self):
+        """Attach any in-flight SEC companyfacts prefetch to self.ticker so downstream graders reuse it."""
+        fut = getattr(self, '_prefetch_sec_fut', None)
+        if fut is None:
+            return
+        self._prefetch_sec_fut = None
+        try:
+            self._companyfacts_cache = fut.result()
+            self.ticker._lynch_sec_gaap = self._companyfacts_cache['facts']['us-gaap']
+        except Exception:
+            pass
+
+    def _get_splits(self):
+        """Return tz-naive normalized stock splits Series.
+
+        For a live yfinance Ticker, queries Yahoo's chart endpoint at interval=3mo (returns the full
+        events.splits table in ~85ms instead of downloading 45 years of daily OHLCV bars in ~350-420ms).
+        Falls back to self.ticker.splits for stubs/fakes or on error."""
+        cached = getattr(self, '_splits_cache', None)
+        if cached is not None:
+            return cached
+        ticker = getattr(self, 'ticker', None)
+        if _is_real_yf_ticker(ticker):
+            try:
+                url = f"https://query2.finance.yahoo.com/v8/finance/chart/{ticker.ticker}"
+                resp = ticker._data.cache_get(url=url, params={"range": "max", "interval": "3mo", "events": "split"})
+                data = resp.json()
+                res = (data.get("chart") or {}).get("result") or []
+                raw_splits = (res[0].get("events") or {}).get("splits") or {} if res else {}
+                tz = res[0].get("meta", {}).get("exchangeTimezoneName") if res else None
+                parsed = {}
+                for v in raw_splits.values():
+                    denom = float(v.get("denominator") or 0)
+                    if denom <= 0:
+                        continue
+                    ts = pd.Timestamp(int(v["date"]), unit="s", tz="UTC")
+                    if tz:
+                        ts = ts.tz_convert(tz)
+                    parsed[ts.tz_localize(None).normalize()] = float(v["numerator"]) / denom
+                s = pd.Series(parsed, dtype=float).sort_index()
+                self._splits_cache = s[s > 0]
+                return self._splits_cache
+            except Exception:
+                pass
+        try:
+            splits = getattr(self, 'ticker', None)
+            splits = splits.splits if splits is not None else None
+            if splits is None or splits.empty:
+                s = pd.Series(dtype=float, index=pd.DatetimeIndex([]))
+            else:
+                s = splits[splits > 0].copy()
+                if getattr(s.index, 'tz', None) is not None:
+                    s.index = s.index.tz_localize(None)
+            self._splits_cache = s
+            return s
+        except Exception:
+            return pd.Series(dtype=float, index=pd.DatetimeIndex([]))
+
+    def _load_hist_5y(self):
+        if getattr(self, '_hist_5y_1mo', None) is None:
+            self._hist_5y_1mo = self.ticker.history(period="5y", interval="1mo")
+        return self._hist_5y_1mo
+
+    def prefetch_stats(self, extra_tasks=None):
+        """Start independent Yahoo/SEC fetches for get_ticker_stats() (and optional caller tasks)
+        concurrently on the shared I/O pool. Safe no-op for fake/mock tickers."""
+        t = getattr(self, 'ticker', None)
+        if not _is_real_yf_ticker(t):
+            return {}
+        if getattr(self, '_prefetch_futs', None) is not None:
+            return self._prefetch_futs
+        pool = _get_io_pool()
+        # Pre-initialize PriceHistory on main thread before any worker calls .history()
+        t._lazy_load_price_history()
+        futs = {
+            "income_stmt": pool.submit(lambda: t.income_stmt),
+            "balance_sheet": pool.submit(lambda: t.balance_sheet),
+            "quarterly_income_stmt": pool.submit(lambda: t.quarterly_income_stmt),
+            "earnings_estimate": pool.submit(lambda: t.earnings_estimate),
+            "splits": pool.submit(self._get_splits),
+            "hist_5y": pool.submit(self._load_hist_5y),
+        }
+        if getattr(self, '_prefetch_sec_fut', None) is None and getattr(self, '_companyfacts_cache', None) is None:
+            def _fetch_sec():
+                cik = self._get_cik(self.symbol)
+                return self._fetch_companyfacts_raw(cik) if cik else None
+            self._prefetch_sec_fut = pool.submit(_fetch_sec)
+        if extra_tasks:
+            for name, fn in extra_tasks.items():
+                futs[name] = pool.submit(fn)
+        self._prefetch_futs = futs
+        return futs
+
+    def _await_prefetch(self, names):
+        futs = getattr(self, '_prefetch_futs', None)
+        if not futs:
+            return
+        for name in names:
+            fut = futs.pop(name, None)
+            if fut is not None:
+                try:
+                    fut.result()
+                except Exception:
+                    pass
 
     @staticmethod
     def _parse_sec_quarterly(facts_gaap, tags, unit_keys):
@@ -353,12 +590,13 @@ class LynchPinEngine:
         """Builds dense TTM EPS series from SEC EDGAR quarterly data.
         Uses most recently filed value per period, then detects and fixes
         unrestated split discontinuities."""
-        time.sleep(0.12)
         cik = self._get_cik(self.symbol)
         if not cik:
             return None
 
         facts = self._get_companyfacts(cik)
+        if not facts:
+            return None
         qeps = self._parse_sec_quarterly(facts['facts']['us-gaap'],
                                          _SEC_EPS_TAGS, _SEC_EPS_UNITS)
         if len(qeps) < 4:
@@ -369,10 +607,8 @@ class LynchPinEngine:
         # Fix split discontinuities: if consecutive quarters jump by ~split ratio,
         # divide the larger side to normalize
         try:
-            splits = self.ticker.splits
-            splits = splits[splits > 0]
+            splits = self._get_splits()
             if not splits.empty:
-                splits.index = splits.index.tz_localize(None)
                 for split_date, ratio in splits.items():
                     if ratio < 1.5:
                         continue
@@ -551,9 +787,10 @@ class LynchPinEngine:
                 if end not in seen or e['filed'] > seen[end][1]:
                     seen[end] = (e['val'], e['filed'])
         splits = pd.Series(dtype=float, index=pd.DatetimeIndex([]))
-        if seen and len(self.ticker.splits):
-            splits = self.ticker.splits[self.ticker.splits > 0]  # a copy: the Ticker's stays tz-aware
-            splits.index = splits.index.tz_localize(None)
+        if seen:
+            s = self._get_splits()
+            if not s.empty:
+                splits = s
         return {end: val / float(splits[splits.index > pd.Timestamp(filed)].prod())
                 for end, (val, filed) in seen.items()}
 
@@ -627,7 +864,9 @@ class LynchPinEngine:
         Fallbacks: trailing-PE-based series (legacy), then PE volatility."""
 
         try:
-            hist = self.ticker.history(period="5y", interval="1mo")
+            hist = getattr(self, '_hist_5y_1mo', None)
+            if hist is None:
+                hist = self.ticker.history(period="5y", interval="1mo")
             if hist.empty or len(hist) < 12:
                 return self._pe_volatility_fallback(curr_peg, growth_pct)
 
@@ -704,6 +943,11 @@ class LynchPinEngine:
             if not curr_price or not yahoo_fwd_pe or yahoo_fwd_pe <= 0:
                 return None
 
+            # Start all independent Yahoo/SEC fetches for stats in parallel (no-op if caller already started them
+            # or on fake/mock tickers). Wait for each group right before it is read.
+            self.prefetch_stats()
+            self._await_prefetch(("income_stmt", "balance_sheet", "earnings_estimate"))
+
             # Yahoo's PEG is paired with its own forward PE (next fiscal year): growth = forwardPE / PEG
             growth_pct = self._get_growth(yahoo_fwd_pe, self.info.get('forwardEps'), eps, enrich=enrich)
             if growth_pct <= 0: return None
@@ -713,6 +957,7 @@ class LynchPinEngine:
             fwd_pe = curr_price / fwd_eps if fwd_eps and fwd_eps > 0 else yahoo_fwd_pe
 
             curr_peg = fwd_pe / growth_pct
+            self._await_prefetch(("hist_5y", "splits", "quarterly_income_stmt"))
             mean_peg, std_peg, dev_sd = self.calculate_peg_statistics(curr_peg, growth_pct)
             trend = self._trailing_eps_trend()  # after the PEG history: reads the statements it fetched
 

@@ -250,9 +250,11 @@
       el("h3", { class: "sub-h", text: "5Y ROI projection" + (st.div_yield >= 0.05 ? ` · incl. ${fx(st.div_yield, 1)}% dividend` : "") }),
       roiBars(st),
       el("div", { class: "chart-slot", id: "chart-slot" }, chartButton()),
-      window.LynchDCF ? el("div", { class: "dcf-slot", id: "dcf-slot" }, dcfButton()) : null,
-      window.LynchTrack ? el("button", { type: "button", class: "btn-ghost btn-track",
-        onclick: () => window.LynchTrack.open(d.ticker || S.sym) }, "View track record") : null);
+      (window.LynchDCF || window.LynchLazy) ? el("div", { class: "dcf-slot", id: "dcf-slot" }, dcfButton()) : null,
+      (window.LynchTrack || window.LynchLazy) ? el("button", { type: "button", class: "btn-ghost btn-track",
+        onpointerenter: () => window.LynchLazy && window.LynchLazy.prefetch("track"),
+        onclick: () => (window.LynchLazy ? window.LynchLazy.ensure("track") : Promise.resolve(window.LynchTrack))
+          .then((m) => m && m.open(d.ticker || S.sym)).catch(() => {}) }, "View track record") : null);
     fillChart();
     fillDcf();
     // widths via CSSOM (CSP forbids inline style attributes)
@@ -306,7 +308,10 @@
     }
     const sym = S.sym, dcf = S.dcf;
     slot.replaceChildren(el("button", { type: "button", class: "btn-ghost btn-track btn-dcf",
-      title: "Edit the 5-year assumptions behind the bear / base / bull ROI", onclick: () => window.LynchDCF.open(sym, dcf) }, "DCF model"));
+      title: "Edit the 5-year assumptions behind the bear / base / bull ROI",
+      onpointerenter: () => window.LynchLazy && window.LynchLazy.prefetch("dcf"),
+      onclick: () => (window.LynchLazy ? window.LynchLazy.ensure("dcf") : Promise.resolve(window.LynchDCF))
+        .then((m) => m && m.open(sym, dcf)).catch(() => {}) }, "DCF model"));
   }
 
   function renderIncome(d) {
@@ -339,14 +344,17 @@
   /* the trading view (tradingview.js): candles at 18 intervals with this card's price levels drawn on them */
   function tvButton(d) {
     const f = S.app.health && S.app.health.features;
-    if (!f || !f.tv || !window.LynchTV) return null;
+    if (!f || !f.tv || !(window.LynchTV || window.LynchLazy)) return null;
     const icon = document.createElementNS(SVG_NS, "svg");
     icon.setAttribute("viewBox", "0 0 24 24"); icon.setAttribute("width", "26"); icon.setAttribute("height", "26"); icon.setAttribute("aria-hidden", "true");
     const p = document.createElementNS(SVG_NS, "path");
     p.setAttribute("d", "M6 3v3M6 15v6M4 6h4v9H4zM12 2v4M12 13v4M10 6h4v7h-4zM18 5v5M18 17v4M16 10h4v7h-4z");
     icon.append(p);
+    const opts = { levels: d.levels || null, info: { name: d.name, stats: d.stats, technicals: d.technicals } };
     return el("button", { type: "button", class: "btn-tv", "aria-label": `Open the trading view of ${d.ticker}`,
-      onclick: () => window.LynchTV.open(d.ticker, { levels: d.levels || null, info: { name: d.name, stats: d.stats, technicals: d.technicals } }) },
+      onpointerenter: () => window.LynchLazy && window.LynchLazy.prefetch("tv"),
+      onclick: () => (window.LynchLazy ? window.LynchLazy.ensure("tv") : Promise.resolve(window.LynchTV))
+        .then((m) => m && m.open(d.ticker, opts)).catch(() => {}) },
       icon, el("span", {}, "Trading view", el("small", { text: "Candles 1m–12M · S/R levels · SMA 50/100/200 · EMA 8/21 · RSI · MACD" })),
       el("span", { class: "chev", "aria-hidden": "true" }, "›"));
   }
@@ -819,7 +827,8 @@
   async function poll(token, sym, refresh) {
     if (token !== S.token) return;
     if (document.hidden) { S.timer = setTimeout(() => poll(token, sym, refresh), 1000); return; }
-    let delay = Date.now() - S.started > 10000 ? 2000 : 1000;
+    const elapsed = Date.now() - S.started;
+    let delay = elapsed < 3000 ? 250 : elapsed < 10000 ? 500 : 1500;
     try {
       // first request = a lookup (counts in the LFU); follow-ups are polls of that same lookup
       const q = refresh ? "?refresh=1" : (S.polled ? "?poll=1" : "");

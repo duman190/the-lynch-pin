@@ -59,6 +59,8 @@ class TickerAnalyzer:
         if self._backends is None:
             self._backends = _default_backends()
             yahoo.install((self.settings.benchmark,))  # dedupe history downloads, count Yahoo 429s
+            from engine.lynch_pin_core import seed_cik_map
+            seed_cik_map(os.path.join(self.settings.cache_dir, "sec_tickers.json"))
             if self.settings.enrich_enabled:  # FMP requests capped per rolling 24 h (the daily scans keep the rest)
                 from ui import fmp_budget
                 fmp_budget.install(fmp_budget.FmpBudget(self.settings.fmp_budget_path, self.settings.fmp_limit))
@@ -113,6 +115,35 @@ class TickerAnalyzer:
             emit(name, state, data)
             return state
 
+        def _isolated_ticker(symbol, tz=None):
+            """Lightweight yfinance.Ticker sharing GLOBAL_SESSION (for parallel .history() calls without
+            sharing mutable PriceHistory state); ui/yahoo.py caches results by symbol."""
+            import yfinance as yf
+            from engine.lynch_pin_core import GLOBAL_SESSION
+            t = yf.Ticker(symbol, session=GLOBAL_SESSION)
+            if tz:
+                t._tz = tz
+            return t
+
+        def _extra_prefetch_tasks(ticker_obj, info, include_grades=True):
+            """Independent Yahoo calls for grades, technicals/levels, and (when enabled) edge backtest."""
+            tz = info.get("exchangeTimezoneName") if isinstance(info, dict) else None
+            tasks = {}
+            if include_grades:
+                tasks["quarterly_balance_sheet"] = lambda: ticker_obj.quarterly_balance_sheet
+                tasks["cashflow"] = lambda: ticker_obj.cashflow
+                tasks["quarterly_cashflow"] = lambda: ticker_obj.quarterly_cashflow
+            tasks["hist_1y"] = lambda: _isolated_ticker(sym, tz).history(period="1y", interval="1d")
+            if not data.get("edge_disabled"):
+                import pandas as pd
+                end = pd.Timestamp.now()
+                start = end - _dt.timedelta(days=int((180 + 252 + 5) * 1.5))
+                bench = self.settings.benchmark
+                tasks["edge_1d"] = lambda: _isolated_ticker(sym, tz).history(start=start, end=end, interval="1d")
+                tasks["edge_5m"] = lambda: _isolated_ticker(sym, tz).history(period="60d", interval="5m")
+                tasks["edge_bench"] = lambda: _isolated_ticker(bench).history(start=start, end=end, interval="1d")
+            return tasks
+
         # 1. quote + GARP stats ────────────────────────────────────────────────
         def do_stats():
             engine = b["engine"](sym)
@@ -142,6 +173,9 @@ class TickerAnalyzer:
             if not isinstance(fwd_pe, (int, float)) or fwd_pe <= 0:
                 data["status"], data["reason"] = "nodata", "no GARP data (negative or absent forward earnings)"
                 return "skipped"
+            prefetch = getattr(engine, "prefetch_stats", None)
+            if callable(prefetch):
+                prefetch(extra_tasks=_extra_prefetch_tasks(engine.ticker, info, include_grades=True))
             row = engine.get_ticker_stats(enrich=self.settings.enrich_enabled)
             # Enriched = the FMP analyst estimate actually made it into the 5Y growth blend
             data["growth_enriched"] = "fmp" in (getattr(engine, "_growth_sources", None) or [])
@@ -165,9 +199,25 @@ class TickerAnalyzer:
             return data
 
         ticker_obj = ctx["engine"].ticker
+        await_prefetch = getattr(ctx["engine"], "_await_prefetch", None)
+
+        # If stats was skipped (e.g. ETF or negative forward PE), grades/technicals/edge still run:
+        # start their Yahoo calls in parallel too when running on a real yfinance Ticker.
+        if getattr(ctx["engine"], "_prefetch_futs", None) is None and callable(await_prefetch):
+            from engine.lynch_pin_core import _get_io_pool, _is_real_yf_ticker
+            if _is_real_yf_ticker(ticker_obj):
+                pool = _get_io_pool()
+                tasks = _extra_prefetch_tasks(ticker_obj, ctx["engine"].info, include_grades=True)
+                tasks["quarterly_income_stmt"] = lambda: ticker_obj.quarterly_income_stmt
+                ctx["engine"]._prefetch_futs = {k: pool.submit(fn) for k, fn in tasks.items()}
 
         # 2-4. grades / technicals / edge — useful even without GARP stats ─────
         def do_grades():
+            finish_sec = getattr(ctx["engine"], "finish_sec_prefetch", None)
+            if callable(finish_sec):
+                finish_sec()
+            if callable(await_prefetch):
+                await_prefetch(("quarterly_income_stmt", "quarterly_balance_sheet", "cashflow", "quarterly_cashflow"))
             ctx["g"] = b["grade_income"](ticker_obj)
             ctx["b"] = b["grade_bs"](ticker_obj)
             data["income"], data["credit"] = format_income(ctx["g"]), format_credit(ctx["b"])
@@ -181,6 +231,8 @@ class TickerAnalyzer:
             return "done" if (ctx["g"] or ctx["b"]) else "skipped"
 
         def do_tech():
+            if callable(await_prefetch):
+                await_prefetch(("hist_1y",))
             ctx["t"] = b["technicals"](ticker_obj)
             data["technicals"] = format_technicals(ctx["t"])
             levels_fn = b.get("levels")
@@ -195,6 +247,8 @@ class TickerAnalyzer:
         def do_edge():
             if data.get("edge_disabled"):
                 return "skipped"
+            if callable(await_prefetch):
+                await_prefetch(("edge_1d", "edge_5m", "edge_bench"))
             ctx["e"] = b["edge"](sym, self.settings.benchmark, 180)
             data["edge"] = dict(ctx["e"]) if ctx["e"] else None
             return "done" if ctx["e"] else "skipped"

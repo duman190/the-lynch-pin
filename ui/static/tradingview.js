@@ -1871,6 +1871,8 @@
   }
 
   function init() {
+    if (S.inited) return;
+    S.inited = true;
     loadPrefs();
     window.addEventListener("popstate", fromURL);
     fromURL();

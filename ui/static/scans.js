@@ -22,12 +22,15 @@
   const fmt = (iso, opts) => localDate(iso).toLocaleDateString(undefined, opts);
 
   /* ── data ───────────────────────────────────────────────────────────────── */
-  async function loadList() {
-    if (S.list && Date.now() - S.fetched < 60000) return S.list;
-    const body = await getJSON("/api/scans");
+  function applyList(body) {
     S.list = (body && Array.isArray(body.scans) ? body.scans : []).filter((s) => KIND_RE.test(s.kind)).reverse();
     S.fetched = Date.now();
     return S.list;
+  }
+
+  async function loadList() {
+    if (S.list && Date.now() - S.fetched < 60000) return S.list;
+    return applyList(await getJSON("/api/scans"));
   }
 
   /** Post text as nodes: $TICKERS of the scan link to their analysis, #tags and @handles in sky. */
@@ -243,6 +246,7 @@
     init(appState) {
       S.app = appState;
       if (!appState.health || appState.health.features.scans === false) return;
+      if (appState.boot && appState.boot.home && appState.boot.home.scans) applyList(appState.boot.home.scans);
       $("#scan-track").addEventListener("scroll", onScroll, { passive: true });
       $("#scan-prev").addEventListener("click", () => scrollToCard(Math.max(0, S.active - 1)));
       $("#scan-next").addEventListener("click", () => scrollToCard(Math.min(S.list.length - 1, S.active + 1)));

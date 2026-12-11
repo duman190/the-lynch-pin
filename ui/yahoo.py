@@ -109,3 +109,13 @@ def install(shared_symbols=("SPY",)):
 
     YFRateLimitError.__init__ = counting_init
     _installed = True
+
+
+def warm():
+    """Pre-warm Yahoo's cookie, crumb, and initial TLS connection so the first cold lookup pays 0ms setup."""
+    try:
+        from engine.lynch_pin_core import GLOBAL_SESSION
+        from yfinance.data import YfData
+        YfData(session=GLOBAL_SESSION)._get_cookie_and_crumb(timeout=10)
+    except Exception:
+        pass

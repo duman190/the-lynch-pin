@@ -41,25 +41,33 @@
       caption(c, d));
   }
 
-  async function load() {
-    clearTimeout(V.timer);
-    if (Date.now() - V.loaded < 60000) return;
-    let d;
-    try { d = await getJSON("/api/valuation"); } catch (_) { return; }
+  function apply(d) {
     const running = (d && d.running) || {};
     const any = d && d.enabled && (d.shiller || d.peg || running.shiller || running.peg);
     $("#valuation").hidden = !any;
-    if (!any) return;
+    if (!any) { V.loaded = Date.now(); return; }
     $("#val-grid").replaceChildren(...CARDS.map((c) => card(c, d[c.key], running[c.key])));
     // a first chart on its way: check again in a minute (the sweep shows its progress meanwhile)
     if (CARDS.some((c) => !d[c.key] && running[c.key])) V.timer = setTimeout(load, 60000);
     else V.loaded = Date.now();
   }
 
+  async function load() {
+    clearTimeout(V.timer);
+    if (Date.now() - V.loaded < 60000) return;
+    let d;
+    try { d = await getJSON("/api/valuation"); } catch (_) { return; }
+    apply(d);
+  }
+
   window.LynchValuation = {
-    init() {
+    init(appState) {
       window.addEventListener("popstate", () => { if (currentView() === "home") load(); });
-      if (currentView() === "home") load();
+      if (currentView() === "home") {
+        const boot = appState && appState.boot && appState.boot.home && appState.boot.home.valuation;
+        if (boot) apply(boot);
+        else load();
+      }
     },
   };
 })();

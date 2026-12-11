@@ -48,21 +48,29 @@
         el("span", { class: "val-sub" }, `${c.sub}${total}`)));
   }
 
+  function apply(d) {
+    const any = d && d.enabled && CARDS.some((c) => d[c.key] && d[c.key].top && d[c.key].top.length);
+    $("#popular").hidden = !any;
+    P.loaded = Date.now();
+    if (!any) return;
+    $("#pop-grid").replaceChildren(...CARDS.map((c) => card(c, d[c.key])));
+  }
+
   async function load() {
     if (Date.now() - P.loaded < 300000) return;  // the server recomputes every 5 minutes
     let d;
     try { d = await getJSON("/api/popular"); } catch (_) { return; }
-    const any = d && d.enabled && CARDS.some((c) => d[c.key] && d[c.key].top && d[c.key].top.length);
-    $("#popular").hidden = !any;
-    if (!any) return;
-    $("#pop-grid").replaceChildren(...CARDS.map((c) => card(c, d[c.key])));
-    P.loaded = Date.now();
+    apply(d);
   }
 
   window.LynchPopular = {
-    init() {
+    init(appState) {
       window.addEventListener("popstate", () => { if (currentView() === "home") load(); });
-      if (currentView() === "home") load();
+      if (currentView() === "home") {
+        const boot = appState && appState.boot && appState.boot.home && appState.boot.home.popular;
+        if (boot) apply(boot);
+        else load();
+      }
     },
   };
 })();

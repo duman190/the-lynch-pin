@@ -33,11 +33,8 @@
         p.image ? el("img", { class: "xw-img", src: p.image, alt: "", loading: "lazy", width: 640, height: 373, decoding: "async" }) : null));
   }
 
-  async function load() {
-    clearTimeout(S.timer);
-    if (Date.now() - S.loaded < 60000) return;
-    let d;
-    try { d = await getJSON("/api/socials"); } catch (_) { return; }
+  function apply(d) {
+    if (!d) return;
     const posts = Array.isArray(d.x) ? d.x.filter((p) => typeof p.url === "string" && p.url.startsWith("https://x.com/")) : [];
     $("#x-widget").hidden = !posts.length;
     $("#x-posts").replaceChildren(...posts.map((p) => row(p, d.handle || "lynch_pin_quant")));
@@ -45,10 +42,22 @@
     else S.loaded = Date.now();
   }
 
+  async function load() {
+    clearTimeout(S.timer);
+    if (Date.now() - S.loaded < 60000) return;
+    let d;
+    try { d = await getJSON("/api/socials"); } catch (_) { return; }
+    apply(d);
+  }
+
   window.LynchSocials = {
-    init() {
+    init(appState) {
       window.addEventListener("popstate", () => { if (currentView() === "home") load(); });
-      if (currentView() === "home") load();
+      if (currentView() === "home") {
+        const boot = appState && appState.boot && appState.boot.home && appState.boot.home.socials;
+        if (boot) apply(boot);
+        else load();
+      }
     },
     _test: { ago },
   };

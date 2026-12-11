@@ -82,12 +82,12 @@ def _sec_facts(ticker_obj):
     already there: LynchPinEngine._get_companyfacts leaves its download on the Ticker."""
     gaap = getattr(ticker_obj, '_lynch_sec_gaap', None)
     if gaap is None:
-        from engine.lynch_pin_core import LynchPinEngine, _SEC_HEADERS, _SEC_SESSION
+        from engine.lynch_pin_core import LynchPinEngine, _SEC_HEADERS, _SEC_SESSION, _sec_wait
         gaap = {}
         try:
             cik = LynchPinEngine._get_cik(ticker_obj.ticker)
             if cik:
-                time.sleep(0.12)  # SEC fair-access limit
+                _sec_wait()  # SEC fair-access limit
                 resp = _SEC_SESSION.get(f'https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json',
                                         headers=_SEC_HEADERS)
                 gaap = resp.json()['facts']['us-gaap']

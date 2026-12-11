@@ -1631,6 +1631,88 @@ class TestLynchPinCore(unittest.TestCase):
         self.assertTrue(30.7 < _avg_eps_growth(45.0) < 45.0)
         self.assertLess(_eps_multiple(86.4), 0.6 * 1.864 ** 5)
 
+    def test_sec_wait_and_seed_cik_map(self):
+        import json, tempfile
+        from engine import lynch_pin_core as core
+        # Monotonic rate limiter: no sleep when idle, sleeps remaining gap when called rapidly
+        sleeps = []
+        clock = [100.0]
+        def fake_sleep(dt):
+            sleeps.append(dt)
+            clock[0] += dt
+        orig_last = core._LAST_SEC_REQ
+        try:
+            core._LAST_SEC_REQ = 0.0
+            with patch.object(core.time, 'monotonic', side_effect=lambda: clock[0]), \
+                    patch.object(core.time, 'sleep', side_effect=fake_sleep):
+                core._sec_wait(0.12)
+                self.assertEqual(sleeps, [])  # idle: 0ms sleep
+                clock[0] += 0.02
+                core._sec_wait(0.12)
+                self.assertEqual(len(sleeps), 1)
+                self.assertAlmostEqual(sleeps[0], 0.10, places=3)
+        finally:
+            core._LAST_SEC_REQ = orig_last
+
+        # seed_cik_map loads both list (ui/names.py) and SEC dict formats without hitting the network
+        orig_map, orig_loaded = core._CIK_MAP, core._CIK_MAP_LOADED
+        try:
+            for payload in (
+                [{"ticker": "msft", "cik_str": 789019, "title": "MICROSOFT CORP"}],
+                {"0": {"ticker": "AAPL", "cik_str": 320193, "title": "Apple Inc."}},
+            ):
+                core._CIK_MAP, core._CIK_MAP_LOADED = None, False
+                with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
+                    json.dump(payload, tf)
+                    path = tf.name
+                try:
+                    n = core.seed_cik_map(path)
+                    self.assertEqual(n, 1)
+                    self.assertTrue(core._CIK_MAP_LOADED)
+                    expected = ("MSFT", "0000789019") if isinstance(payload, list) else ("AAPL", "0000320193")
+                    self.assertEqual(core.LynchPinEngine._get_cik(expected[0]), expected[1])
+                finally:
+                    os.unlink(path)
+        finally:
+            core._CIK_MAP, core._CIK_MAP_LOADED = orig_map, orig_loaded
+
+    def test_get_splits_fast_chart_endpoint_and_fallback(self):
+        from types import SimpleNamespace
+        from engine import lynch_pin_core as core
+        # Fast chart path parses events.splits with timezone normalization
+        e = core.LynchPinEngine.__new__(core.LynchPinEngine)
+        e.symbol = 'AAPL'
+        resp = MagicMock()
+        resp.json.return_value = {
+            "chart": {"result": [{
+                "meta": {"exchangeTimezoneName": "America/New_York"},
+                "events": {"splits": {
+                    "1598880600": {"date": 1598880600, "numerator": 4, "denominator": 1},
+                    "1402320600": {"date": 1402320600, "numerator": 7, "denominator": 1},
+                }},
+            }]}
+        }
+        fake_data = MagicMock()
+        fake_data.cache_get.return_value = resp
+        e.ticker = SimpleNamespace(ticker='AAPL', _data=fake_data)
+        with patch.object(core, '_is_real_yf_ticker', return_value=True):
+            s = e._get_splits()
+        self.assertEqual(list(s.values), [7.0, 4.0])
+        self.assertEqual([d.strftime('%Y-%m-%d') for d in s.index], ['2014-06-09', '2020-08-31'])
+        self.assertIsNone(s.index.tz)
+        # Cached on instance: second call doesn't re-hit Yahoo
+        self.assertEqual(len(e._get_splits()), 2)
+        self.assertEqual(fake_data.cache_get.call_count, 1)
+
+        # Fallback path for fake/mock tickers reads .splits directly
+        e2 = core.LynchPinEngine.__new__(core.LynchPinEngine)
+        e2.symbol = 'NVDA'
+        idx = pd.DatetimeIndex(['2024-06-10'], tz='America/New_York')
+        e2.ticker = SimpleNamespace(splits=pd.Series([10.0], index=idx))
+        s2 = e2._get_splits()
+        self.assertEqual(list(s2.values), [10.0])
+        self.assertIsNone(s2.index.tz)
+
     @patch('engine.lynch_pin_core.yf.Ticker')
     def test_get_growth(self, mock_ticker):
         from engine.lynch_pin_core import LynchPinEngine

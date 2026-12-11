@@ -39,6 +39,9 @@ def _child_main(conn, settings, backends_spec):
     analyzer = TickerAnalyzer(settings, backends=_resolve(backends_spec)() if backends_spec else None)
     try:
         analyzer.backends  # import yfinance / pandas (and pyplot without the native chart) now, not on the first lookup
+        if backends_spec is None:
+            from ui import yahoo
+            threading.Thread(target=yahoo.warm, name="lynch-yahoo-warm", daemon=True).start()
     except Exception as e:  # reported per job by run() below
         print(f"⚠️  analysis worker could not load the engine: {type(e).__name__}: {e}", flush=True)
     while True:

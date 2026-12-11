@@ -13,26 +13,25 @@
   <link rel="icon" type="image/png" href="/static/img/favicon.png">
   <link rel="apple-touch-icon" href="/static/img/apple-touch-icon.png">
   <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="preload" as="image" type="image/webp" href="/static/img/hero_wide.webp" media="(min-width: 701px)" fetchpriority="high">
+  <link rel="preload" as="image" type="image/webp" href="/static/img/hero_square.webp" media="(max-width: 700px)" fetchpriority="high">
   <link rel="stylesheet" href="/static/app.css">
-  <link rel="stylesheet" href="/static/tradingview.css">
   <script src="/static/app.js" defer></script>
   <script src="/static/search.js" defer></script>
-  <script src="/static/tradingview.js" defer></script>
   <script src="/static/scans.js" defer></script>
   <script src="/static/socials.js" defer></script>
   <script src="/static/valuation.js" defer></script>
   <script src="/static/popular.js" defer></script>
-  <script src="/static/track.js" defer></script>
-  <script src="/static/dcf.js" defer></script>
-  <script src="/static/portfolio.js" defer></script>
-  <script src="/static/backtest.js" defer></script>
 </head>
 <body>
   <a class="skip" href="#main">Skip to content</a>
 
   <header class="topbar" role="banner">
     <a class="brand js-home" href="/" aria-label="The Lynch Pin Quant Portal home">
-      <img src="/static/img/logo-132.png" alt="" width="40" height="40">
+      <picture>
+        <source type="image/webp" srcset="/static/img/logo-132.webp" width="40" height="40">
+        <img src="/static/img/logo-132.png" alt="" width="40" height="40" decoding="async">
+      </picture>
       <span class="brand-text"><strong>THE LYNCH PIN</strong><span>Quant Portal</span></span>
     </a>
     <div class="chips">
@@ -212,7 +211,10 @@
           <p><strong class="sky">Bull / Base / Bear ROI</strong> — annualised 5-year return under a terminal-multiple framework with growth decay.</p>
           <p class="muted small">Quant scans, not financial advice. Math can be mistaken. Investing involves risk. Always DYOR. 🫶</p>
         </div>
-        <img class="banner" src="/static/img/banner.jpg" alt="The Lynch Pin banner: A data-driven guide to finding growth at a discount. PEG = P/E ÷ Growth. Quote: My best stocks have been the third year, the fourth year, the fifth year I've owned them — Peter Lynch." width="1600" height="534">
+        <picture>
+          <source type="image/webp" srcset="/static/img/banner.webp" width="1600" height="534">
+          <img class="banner" src="/static/img/banner.jpg" alt="The Lynch Pin banner: A data-driven guide to finding growth at a discount. PEG = P/E ÷ Growth. Quote: My best stocks have been the third year, the fourth year, the fifth year I've owned them — Peter Lynch." width="1600" height="534" loading="lazy" decoding="async">
+        </picture>
       </div>
     </section>
   </main>
