@@ -50,6 +50,12 @@ def _bull_bear_roi(row):
         return "N/A"
 
 
+def _regime_label(row):
+    """Uppercase valuation regime for the chart title ('COMPOUNDER', 'CYCLICAL', 'INFLECTION', ...)."""
+    from engine.cyclical_roi import format_regime
+    return format_regime(row.get('Cycle') if hasattr(row, 'get') else None)
+
+
 class _SectionsFrame(FancyBboxPatch):
     """The round box around a stat box's section texts (``_boxed_text``), sized around them when drawn like a
     text's own bbox patch, and like it left out of tight_layout."""
@@ -303,7 +309,7 @@ class LynchPinVisualizer:
                  bbox=dict(facecolor='#FF4B2B', edgecolor='none', boxstyle='round,pad=0.4'))
 
         # Header & Labels
-        ax.set_title(f'{ticker} VALUATION DEVIATION (PEG)', loc='left', 
+        ax.set_title(f'{ticker} VALUATION ({_regime_label(row)})', loc='left',
                      fontsize=20, fontweight='bold', color=sky_blue, pad=35)
         
         box_style = dict(facecolor='#1A1A1A', edgecolor='#333333', alpha=0.9)
@@ -339,7 +345,7 @@ class LynchPinVisualizer:
             # 6M bull / bear edge on one line
             edge = f"{edge_result['bull_acc']:.0f}/{edge_result['bear_acc']:.0f}"
             stats_text += f"\n- Bull/Bear %:{edge:>10}"
-        _boxed_text(ax, 0.02, 1.02, stats_text, 'left', box_style, fontsize=16, color='#E0E0E0',
+        _boxed_text(ax, 0.012, 1.045, stats_text, 'left', box_style, fontsize=16, color='#E0E0E0',
                     family='monospace', zorder=9, fontweight='bold', parse_math=False)
 
         # Income grade + Credit rating (single box, right side)
@@ -366,14 +372,14 @@ class LynchPinVisualizer:
                     right_lines.append(f"  {label:<10} {'N/A':>8}")
 
         if right_lines:
-            _boxed_text(ax, 0.98, 1.09, "\n".join(right_lines), 'right', box_style, fontsize=16,
+            _boxed_text(ax, 0.988, 1.098, "\n".join(right_lines), 'right', box_style, fontsize=16,
                         color='#E0E0E0', family='monospace', zorder=9, fontweight='bold')
 
         ax.set_xlabel('PEG RATIO', fontweight='bold', fontsize=14, alpha=0.7)
         ax.set_yticks([])
         for spine in ['top', 'right', 'left']: ax.spines[spine].set_visible(False)
 
-        plt.tight_layout()
+        plt.tight_layout(pad=0.54)
         path = os.path.join(self.output_dir, f"{ticker}_valuation.png")
         plt.savefig(path, dpi=300, facecolor='#121212')
         plt.close()
@@ -478,7 +484,7 @@ class LynchPinVisualizer:
         # Created at the output dpi: multi-line text is laid out with dpi-rounded
         # line heights, so measuring at 100 dpi and saving at 300 would misplace
         # the boxes by up to a line.
-        H, MARGIN, GAP = 7.0, 0.3, 0.45       # inches: canvas height, outer margin, donut→box gap
+        H, MARGIN, GAP = 7.0, 0.15, 0.45       # inches: canvas height, outer margin, donut→box gap
         fig = plt.figure(figsize=(12, H), dpi=300)
         ax = fig.add_axes([0.0, 0.0, 0.5, 0.5])  # donut; positioned once the layout is known
 
@@ -581,7 +587,7 @@ class LynchPinVisualizer:
             fig.canvas.draw()
             _, t_y0, _, t_y1 = _extent_in(title)
             title_h = t_y1 - t_y0
-            ring_top = H - MARGIN - title_h - 0.2       # 0.2in breathing room under the title
+            ring_top = H - MARGIN - title_h - 0.1       # 0.1in breathing room under the title
             ring_bottom = MARGIN
             D = ring_top - ring_bottom                  # visible donut diameter (axes size)
             for fs in (16, 15, 14, 13, 12, 11):

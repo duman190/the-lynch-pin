@@ -329,8 +329,39 @@ def _solve_growth(k, g_base):
     return (lo + hi) / 2
 
 
+def _align_scenarios(raw_scenarios, a, hist):
+    """Align precomputed engine scenarios (from cyclical_roi) to DCF anchors so net_margin == margin_of(a, sc)
+    and project(a, sc)['ret_pe'] reproduces the engine's ROI identically."""
+    conv = hist.get("conversion")
+    if conv is None and hist.get("fcf_margin") and hist.get("net_margin") and hist["net_margin"] > 0:
+        conv = hist["fcf_margin"] / hist["net_margin"]
+    conv = _clamp(conv, *CONVERSION) if conv is not None else 1.0
+    out = {}
+    for name in SCENARIOS:
+        s0 = raw_scenarios[name]
+        sc = {
+            "rev_growth": float(s0["rev_growth"]),
+            "eps_growth": float(s0["eps_growth"]),
+            "shares": float(s0["shares"]),
+            "pe": float(s0["pe"]),
+            "desired": float(s0.get("desired", DESIRED)),
+        }
+        m_exit = margin_of(a, sc)
+        sc["net_margin"] = m_exit
+        # Keep the scenario's FCF conversion ratio consistent with exit margin so P/FCF agrees with P/E
+        orig_m = float(s0.get("net_margin") or m_exit or 1.0)
+        orig_f = float(s0.get("fcf_margin") or (orig_m * conv))
+        ratio = _clamp(orig_f / orig_m, *CONVERSION) if orig_m > 0 else conv
+        sc["fcf_margin"] = m_exit * ratio
+        sc["pfcf"] = sc["pe"] / ratio if ratio > 0 else sc["pe"]
+        out[name] = sc
+    return out
+
+
 def _scenarios(proj, a, hist):
     """The three prefilled scenarios (inputs in % and ×)."""
+    if proj.get("scenarios"):
+        return _align_scenarios(proj["scenarios"], a, hist)
     g_base = proj["eps_multiple"] ** (1 / YEARS) - 1          # the engine's faded path as one constant rate
     pe_base = proj["pegs"]["base"] * proj["terminal_growth"]  # the engine's terminal forward PE
     s = _clamp(hist["shares"], -SHARES_CLAMP, SHARES_CLAMP) / 100 if hist.get("shares") is not None else 0.0
@@ -412,11 +443,23 @@ def build(engine, data, today=None):
     if check > 0.05:  # the prefill must reproduce the engine's three ROIs
         print(f"⚠️  {data.get('ticker')} DCF prefill is {check:.2f} points off the engine's ROI")
     day = today or _dt.date.today()
-    return _clean({
+    out = {
         "v": 1, "asof": day.isoformat(), "currency": currency, "fin_currency": fin_currency,
         "years": YEARS, "labels": [f"{day.year + t}E" for t in range(1, YEARS + 2)],
         "anchors": anchors, "history": points, "hist": hist, "scenarios": scenarios,
         "engine": {"roi": proj["roi"], "growth": proj["growth_pct"], "pegs": proj["pegs"],
                    "terminal_growth": proj["terminal_growth"]},
+        "weights": {"bear": 25, "base": 50, "bull": 25},
         "desired": DESIRED,
-    })
+    }
+    cyc = proj.get("cycle")
+    if isinstance(cyc, dict) and (cyc.get("w_cyc") or 0) > 0:
+        out["cycle"] = {k: cyc[k] for k in ("regime", "phase", "w_cyc", "m_10y", "m_ntm", "rev_vs_trend") if k in cyc}
+        if proj.get("presets"):
+            out["presets"] = {
+                pname: _align_scenarios(psc, anchors, hist)
+                for pname, psc in proj["presets"].items() if psc
+            }
+            if proj.get("peg_roi"):
+                out["engine"]["peg_roi"] = proj["peg_roi"]
+    return _clean(out)

@@ -17,7 +17,7 @@ use crate::layout::{
 use crate::ChartError;
 
 const H_IN: f64 = 7.0; // canvas height
-const MARGIN_IN: f64 = 0.3; // outer margin
+const MARGIN_IN: f64 = 0.15; // outer margin
 const GAP_IN: f64 = 0.45; // donut → boxes
 const RING_WIDTH: f64 = 0.42;
 const R_IN: f64 = 1.0 - RING_WIDTH;
@@ -97,7 +97,7 @@ pub fn layout(d: &Donut, fonts: &Fonts) -> Result<Layout, ChartError> {
     let mut out = None;
     for _ in 0..6 {
         let (_, title_h) = measure(&fonts.sans_bold, &d.title, 20.0 * s);
-        let ring_top = H_IN - MARGIN_IN - title_h - 0.2;
+        let ring_top = H_IN - MARGIN_IN - title_h - 0.1;
         let diameter = ring_top - MARGIN_IN;
         let (mut tb, mut lb, mut gap, mut used) = ((0.0, 0.0), (0.0, 0.0), 0.0, 16.0);
         for fs in [16.0, 15.0, 14.0, 13.0, 12.0, 11.0] {

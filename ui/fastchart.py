@@ -160,6 +160,12 @@ def _bull_bear_roi(row):
         return "N/A"
 
 
+def _regime_label(row):
+    """Uppercase valuation regime for the chart title ('COMPOUNDER', 'CYCLICAL', 'INFLECTION', ...)."""
+    from engine.cyclical_roi import format_regime
+    return format_regime(row.get('Cycle') if hasattr(row, 'get') else None)
+
+
 def chart_text(row, grade_result=None, bs_result=None, tech_result=None, edge_result=None):
     """The ``chart`` part of a render request: the strings plot_ticker_distribution draws, and its numbers."""
     ticker = row['Ticker'].replace('*', '')
@@ -216,7 +222,7 @@ def chart_text(row, grade_result=None, bs_result=None, tech_result=None, edge_re
             else:
                 right_lines.append(f"  {label:<10} {'N/A':>8}")
 
-    chart = {"title": f'{ticker} VALUATION DEVIATION (PEG)', "badge": f' {z_score} SD ',
+    chart = {"title": f'{ticker} VALUATION ({_regime_label(row)})', "badge": f' {z_score} SD ',
              "left_box": stats_text, "right_box": "\n".join(right_lines),
              "peg": float(current_peg), "mean": float(mean_peg), "z": float(z_score)}
     # matplotlib parses these three as math text when they hold '$' (the stats box is drawn with parse_math=False)

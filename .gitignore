@@ -215,3 +215,6 @@ __marimo__/
 .aider*
 .DS_Store
 **/ .DS_Store
+
+# Local brainstorming / roadmap notes
+FEATURE_IDEAS.md

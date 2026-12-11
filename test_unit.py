@@ -2569,5 +2569,140 @@ class TestMainPortfolioHelpers(unittest.TestCase):
         self.assertNotIn('PORTFOLIO', p2)
 
 
+# ─── engine/cyclical_roi.py ───
+
+class TestCyclicalROI(unittest.TestCase):
+
+    @staticmethod
+    def _make_gaap(years, revs, nis, ois, ocfs=None, capexs=None):
+        def entries(vals):
+            return [
+                {"form": "10-K", "start": f"{y}-01-01", "end": f"{y}-12-31",
+                 "filed": f"{y + 1}-02-15", "val": v}
+                for y, v in zip(years, vals)
+            ]
+        gaap = {
+            "Revenues": {"units": {"USD": entries(revs)}},
+            "NetIncomeLoss": {"units": {"USD": entries(nis)}},
+            "OperatingIncomeLoss": {"units": {"USD": entries(ois)}},
+        }
+        if ocfs is not None:
+            gaap["NetCashProvidedByUsedInOperatingActivities"] = {"units": {"USD": entries(ocfs)}}
+        if capexs is not None:
+            gaap["PaymentsToAcquirePropertyPlantAndEquipment"] = {"units": {"USD": entries(capexs)}}
+        return gaap
+
+    @staticmethod
+    def _peg_proj(price=700.0, eps=80.0, growth=28.0, mean=0.5, curr=0.35, sd=0.15, div=0.0):
+        from engine.lynch_pin_core import _eps_multiple, _growth_decay, _scenario_pegs
+        em = _eps_multiple(growth)
+        tg = growth ** _growth_decay(growth)
+        pegs = dict(zip(("bull", "base", "bear"), _scenario_pegs(growth, mean, curr, sd)))
+        roi = {k: (((p * tg * eps * em / price) ** 0.2) - 1) * 100 + div for k, p in pegs.items()}
+        return {"price": price, "growth_pct": growth, "base_eps": eps, "eps_multiple": em,
+                "terminal_growth": tg, "pegs": pegs, "roi": roi, "div_yield": div}
+
+    def test_compounder_and_guardrails_stay_pure_peg(self):
+        from engine.cyclical_roi import compute_cycle_profile, format_cycle_badge
+        yrs = list(range(2016, 2026))
+        # Steady compounder (MSFT-like): consistent ~35-42% op margin, rising revenue
+        revs = [100e9 * (1.13 ** i) for i in range(10)]
+        ois = [r * (0.36 + 0.008 * i) for i, r in enumerate(revs)]
+        nis = [r * (0.30 + 0.006 * i) for i, r in enumerate(revs)]
+        gaap = self._make_gaap(yrs, revs, nis, ois)
+        c = compute_cycle_profile(gaap, {"sector": "Technology"}, revs[-1] * 1.13, 0.36)
+        self.assertEqual(c["n_yrs"], 10)
+        self.assertEqual(c["w_cyc"], 0.0)
+        self.assertEqual(c["regime"], "compounder")
+        self.assertIsNone(format_cycle_badge(c))
+
+        # Cyclical history but Financial Services / Real Estate → excluded
+        cyc_revs = [20e9, 30e9, 23e9, 21e9, 28e9, 31e9, 16e9, 25e9, 37e9, 50e9]
+        cyc_ois = [6e9, 15e9, 7e9, 3e9, 6e9, 9e9, -5e9, 2e9, 10e9, 20e9]
+        cyc_nis = [5e9, 14e9, 6e9, 2.5e9, 5.5e9, 8e9, -5.8e9, 1e9, 8.5e9, 17e9]
+        cyc_gaap = self._make_gaap(yrs, cyc_revs, cyc_nis, cyc_ois)
+        for sec, exp_reg in (("Financial Services", "financial"), ("Real Estate", "real_estate")):
+            c_sec = compute_cycle_profile(cyc_gaap, {"sector": sec}, 140e9, 0.60)
+            self.assertEqual((c_sec["w_cyc"], c_sec["regime"]), (0.0, exp_reg))
+
+        # Short history (<6Y) → excluded
+        short_gaap = self._make_gaap(yrs[-4:], cyc_revs[-4:], cyc_nis[-4:], cyc_ois[-4:])
+        self.assertEqual(compute_cycle_profile(short_gaap, {"sector": "Technology"}, 140e9, 0.60)["w_cyc"], 0.0)
+
+        # Young IPO scaling from early startup losses (PLTR-like: never collapsed after turning profitable)
+        ipo_yrs = list(range(2020, 2026))
+        ipo_revs = [1.1e9, 1.5e9, 1.9e9, 2.2e9, 2.9e9, 4.0e9]
+        ipo_ois = [-1.2e9, -0.4e9, -0.16e9, 0.12e9, 0.31e9, 0.90e9]
+        ipo_nis = [-1.1e9, -0.5e9, -0.37e9, 0.21e9, 0.46e9, 1.10e9]
+        ipo_gaap = self._make_gaap(ipo_yrs, ipo_revs, ipo_nis, ipo_ois)
+        c_ipo = compute_cycle_profile(ipo_gaap, {"sector": "Technology"}, 5.8e9, 0.35)
+        self.assertEqual(c_ipo["n_yrs"], 6)
+        self.assertEqual(c_ipo["w_cyc"], 0.0)
+
+    def test_peak_and_trough_cyclical_normalization_and_endogenous_buybacks(self):
+        from types import SimpleNamespace
+        from engine.cyclical_roi import (
+            apply_cyclical_adjustment, compute_cycle_profile,
+            describe_cyclical_base_math, format_cycle_badge, weighted_roi,
+        )
+        yrs = list(range(2016, 2026))
+        revs = [20e9, 30e9, 23e9, 21e9, 28e9, 31e9, 16e9, 25e9, 37e9, 50e9]
+        ois = [6e9, 15e9, 7e9, 3e9, 6e9, 9e9, -5e9, 2e9, 10e9, 20e9]
+        nis = [5e9, 14e9, 6e9, 2.5e9, 5.5e9, 8e9, -5.8e9, 1e9, 8.5e9, 17e9]
+        ocfs = [8e9, 17e9, 11e9, 8e9, 12e9, 15e9, 2e9, 9e9, 17e9, 28e9]
+        capexs = [5e9, 9e9, 9e9, 8e9, 10e9, 12e9, 7e9, 8e9, 13e9, 16e9]
+        gaap = self._make_gaap(yrs, revs, nis, ois, ocfs, capexs)
+
+        # Peak boom (MU-like): NTM rev 150B (~4x trend), NTM margin 60% vs ~19% 10Y median
+        eng = SimpleNamespace(
+            info={"sector": "Technology", "sharesOutstanding": 1.13e9, "marketCap": 800e9,
+                  "nextFiscalYearEnd": 4102444800.0},
+            _companyfacts_cache={"facts": {"us-gaap": gaap}},
+            _pe_history=pd.Series([12.0, 14.0, 16.0, 18.0, 15.0]),
+            ticker=SimpleNamespace(
+                revenue_estimate=pd.DataFrame({"avg": [150e9, 165e9]}, index=["0y", "+1y"]),
+                income_stmt=pd.DataFrame(), cashflow=pd.DataFrame(),
+                quarterly_income_stmt=pd.DataFrame(), quarterly_cashflow=pd.DataFrame(),
+            ),
+        )
+        peg = self._peg_proj(price=700.0, eps=80.0, growth=28.0)
+        res = apply_cyclical_adjustment(eng, peg)
+        cyc = res["cycle"]
+        self.assertGreater(cyc["w_cyc"], 0.75)
+        self.assertEqual((cyc["regime"], cyc["phase"]), ("cyclical", "peak"))
+        self.assertEqual(format_cycle_badge(cyc), "Cyclical · Peak")
+        self.assertEqual(set(res["presets"]), {"blended", "midcycle", "peg"})
+        sc = res["scenarios"]
+        self.assertLess(sc["bear"]["rev_growth"], 0)
+        self.assertLess(sc["bear"]["eps_growth"], 0)
+        self.assertTrue(-10.0 <= sc["base"]["shares"] < 0.0)  # FCF-funded buybacks capped at -10%/yr
+        self.assertLess(sc["bull"]["pe"], sc["base"]["pe"])   # inverse-margin P/E at peak
+        self.assertAlmostEqual(res["weighted_roi"], weighted_roi(res["roi"], 0.0), places=6)
+        txt = describe_cyclical_base_math(res["roi"]["base"], 700.0 / 80.0, 0.0, cyc, sc["base"])
+        self.assertIn("Cyclical · Peak normalized model", txt)
+        self.assertIn("share buybacks", txt)
+
+        # Trough phase: low revenue & compressed margin → phase == 'trough' and margins recover upward
+        c_trough = compute_cycle_profile(gaap, {"sector": "Technology"}, 18e9, 0.04)
+        self.assertEqual(c_trough["phase"], "trough")
+        self.assertGreater(c_trough["w_cyc"], 0.5)
+
+    def test_ai_research_build_dataset_uses_cyclical_base_math(self):
+        from engine.ai_research import LynchPinResearcher
+        row = {
+            "Ticker": "MU", "PE": 18.0, "FwdPE": 8.5, "2YFwd": 7.0, "5YGrowth": "28.0%",
+            "PEG": 0.30, "Mean": 0.25, "Dev_SD": 0.5, "Bull": "32.0%", "Base": "21.0%", "Bear": "-4.0%",
+            "Cycle": {
+                "regime": "cyclical", "phase": "peak", "w_cyc": 0.91, "m_10y": 0.14, "m_ntm": 0.64,
+                "rev_vs_trend": 5.3,
+                "base_sc": {"rev_growth": -6.6, "eps_growth": -8.0, "net_margin": 39.0, "shares": -6.4, "pe": 15.7},
+            },
+        }
+        ds = LynchPinResearcher.build_dataset([row])
+        self.assertIn("Cyclical · Peak normalized model", ds)
+        self.assertIn("net margin normalizing to 39.0%", ds)
+        self.assertNotIn("compounds at 28.0%", ds)
+
+
 if __name__ == '__main__':
     unittest.main()

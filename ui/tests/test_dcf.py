@@ -250,3 +250,35 @@ def test_pipeline_attaches_dcf_and_survives_failure(settings):
 
     r2 = TickerAnalyzer(settings, backends=fakes.backends(dcf=boom)).run("MSFT")
     assert r2["status"] == "done" and r2["stages"]["grades"] == "done" and r2["dcf"] is None
+
+
+def test_build_with_cyclical_projection_exports_presets_and_reproduces_roi():
+    base_proj = projection(price=700.0, eps=80.0, growth=28.0, mean=0.5, curr=0.35, sd=0.15, div=0.0)
+    blended = {
+        "bear": {"rev_growth": -18.0, "eps_growth": -25.0, "net_margin": 20.0, "fcf_margin": 12.0, "shares": -4.0, "pe": 13.0, "pfcf": 20.0, "desired": 9.0},
+        "base": {"rev_growth": -6.0, "eps_growth": -8.0, "net_margin": 38.0, "fcf_margin": 24.0, "shares": -6.5, "pe": 15.5, "pfcf": 22.0, "desired": 9.0},
+        "bull": {"rev_growth": 0.0, "eps_growth": 3.0, "net_margin": 52.0, "fcf_margin": 36.0, "shares": -7.5, "pe": 13.0, "pfcf": 18.0, "desired": 9.0},
+    }
+    roi = {
+        k: (((sc["pe"] * 80.0 * (1 + sc["eps_growth"] / 100) ** 5 / 700.0) ** 0.2) - 1) * 100
+        for k, sc in blended.items()
+    }
+    cyc_proj = dict(
+        base_proj,
+        roi=roi,
+        peg_roi=dict(base_proj["roi"]),
+        cycle={"regime": "cyclical", "phase": "peak", "w_cyc": 0.91, "m_10y": 0.14, "m_ntm": 0.60, "rev_vs_trend": 4.2},
+        scenarios=blended,
+        presets={"blended": blended, "midcycle": blended, "peg": blended},
+    )
+    e = FakeEngine(info={"sharesOutstanding": 1.13e9, "trailingEps": 70.0}, proj=cyc_proj)
+    e.ticker.revenue_estimate = pd.DataFrame({"avg": [150e9, 165e9], "currency": ["USD", "USD"]}, index=["0y", "+1y"])
+    d = dcf.build(e, data_for(), today=dt.date(2026, 12, 1))
+    assert d["weights"] == {"bear": 25, "base": 50, "bull": 25}
+    assert d["cycle"]["regime"] == "cyclical" and d["cycle"]["phase"] == "peak"
+    assert set(d["presets"]) == {"blended", "midcycle", "peg"}
+    assert "peg_roi" in d["engine"]
+    for name in dcf.SCENARIOS:
+        r = dcf.project(d["anchors"], d["scenarios"][name])
+        assert r["ret_pe"] == pytest.approx(roi[name], abs=1e-3)
+        assert r["net_margin"] == pytest.approx(d["scenarios"][name]["net_margin"], abs=1e-4)

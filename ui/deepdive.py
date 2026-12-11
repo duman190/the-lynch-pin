@@ -65,9 +65,9 @@ high) and the three reasons that decide it.
 3. What the last two quarters, the calls and the 10-Q show: numbers, trends, guidance.
 4. Key issues and how management is addressing them, with your judgement of credibility.
 5. Red flags and worrying trends, most serious first.
-6. Valuation: is the snapshot's Base ROI realistic? What revenue growth, margins and exit multiple must be \
+6. Valuation: is the snapshot's Base ROI realistic? What revenue growth, margins, share-count change and exit multiple must be \
 true, and how does the expected return compare with the S&P 500? State the S&P 500 return you assume and how \
-you derived it.
+you derived it. End this section with a compact JSON block (`bear`, `base`, `bull`, each with `rev_growth`, `net_margin`, `fcf_margin`, `shares`, `pe`, `pfcf`, plus `weights`: `[25, 50, 25]`) so the user can paste your scenarios directly into the DCF model.
 7. Price levels to watch: a table with the level, what it is (support, resistance, volume node, \
 accumulation zone, expected range, moving average, 52-week high or low), the expected annual return if \
 bought there, and what to do there (start a position, add, trim, re-assess the thesis). Start from the levels \

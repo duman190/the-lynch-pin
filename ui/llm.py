@@ -653,25 +653,35 @@ def portal_data(d):
         bull, base, bear = (_num(st.get(k)) for k in ("Bull", "Base", "Bear"))
         if None not in (bull, base, bear):
             out.append(f"5Y ROI/yr: bull {bull:.1f}%, base {base:.1f}%, bear {bear:.1f}%")
-            math = implied_terminal_pe(st)
-            if math:
-                from engine.lynch_pin_core import _avg_eps_growth  # growth fades from 20% (engine ROI math)
+            cyc = st.get("cycle")
+            if isinstance(cyc, dict) and (cyc.get("w_cyc") or 0) >= 0.25 and cyc.get("base_sc"):
+                from engine.cyclical_roi import describe_cyclical_base_math
                 div = _num(st.get("div_yield")) or 0.0
-                out.append(f"Reverse DCF: {base:.1f}% base ROI"
-                           + (f" ({div:.1f}% of it dividend yield)" if div >= 0.05 else "")
-                           + f" requires EPS +{_avg_eps_growth(math[0]):.1f}%/yr for 5 years, "
-                           f"re-rating {fwd:.1f}x to {math[1]:.1f}x forward PE")
-                trend = _num(st.get("trend_pct"))
-                view = trend_vs_forecast(g, trend)
-                if view:  # what 📊 weighs the forecast against (ui/quick.py)
-                    out.append(f"EPS trend {trend:+.1f}%/yr over {st.get('trend_years') or 1}Y: the {g:.1f}%/yr "
-                               f"growth forecast is {TREND_READS[view]}")
-                # rule-based, with its reason, on a line of its own: at the end of the reverse-DCF line the 27B
-                # kept "achievable" 2 times in 6 (NVDA, AMD: it wrote "a stretch" for 40% growth), here 6/6
+                out.append(f"Reverse DCF: {describe_cyclical_base_math(base, fwd, div, cyc, cyc['base_sc'])}")
                 verdict = VERDICT_WORDS.get(quick.get("dcf_verdict"))
                 if verdict:
                     out.append(f"Verdict on the assumptions: {verdict}"
                                + (f" ({quick['dcf_why']})" if quick.get("dcf_why") else ""))
+            else:
+                math = implied_terminal_pe(st)
+                if math:
+                    from engine.lynch_pin_core import _avg_eps_growth  # growth fades from 20% (engine ROI math)
+                    div = _num(st.get("div_yield")) or 0.0
+                    out.append(f"Reverse DCF: {base:.1f}% base ROI"
+                               + (f" ({div:.1f}% of it dividend yield)" if div >= 0.05 else "")
+                               + f" requires EPS +{_avg_eps_growth(math[0]):.1f}%/yr for 5 years, "
+                               f"re-rating {fwd:.1f}x to {math[1]:.1f}x forward PE")
+                    trend = _num(st.get("trend_pct"))
+                    view = trend_vs_forecast(g, trend)
+                    if view:  # what 📊 weighs the forecast against (ui/quick.py)
+                        out.append(f"EPS trend {trend:+.1f}%/yr over {st.get('trend_years') or 1}Y: the {g:.1f}%/yr "
+                                   f"growth forecast is {TREND_READS[view]}")
+                    # rule-based, with its reason, on a line of its own: at the end of the reverse-DCF line the 27B
+                    # kept "achievable" 2 times in 6 (NVDA, AMD: it wrote "a stretch" for 40% growth), here 6/6
+                    verdict = VERDICT_WORDS.get(quick.get("dcf_verdict"))
+                    if verdict:
+                        out.append(f"Verdict on the assumptions: {verdict}"
+                                   + (f" ({quick['dcf_why']})" if quick.get("dcf_why") else ""))
     inc = d.get("income") or {}
     if inc.get("grade"):
         items = [f"{_INCOME_NAMES.get(i['label'], i['label'])} {i['growth'] * 100:+.0f}%"

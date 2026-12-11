@@ -219,6 +219,29 @@
     return el("span", { class: `growth-tag ${enriched ? "tag-on" : "tag-off"}` }, enriched ? "Enriched" : "Not enriched");
   }
 
+  const REGIME_TITLES = {
+    compounder: "Compounder", cyclical: "Cyclical", inflection: "Inflection",
+    semi_cyclical: "Semi-cyclical", financial: "Financial", real_estate: "Real Estate",
+  };
+  function regimeTitle(cyc) {
+    return (cyc && REGIME_TITLES[cyc.regime]) || "Compounder";
+  }
+
+  /** Cycle regime & phase badge beside the 5Y ROI header when cyclical normalization is active. */
+  function cycleBadge(cyc) {
+    if (!cyc || !isNum(cyc.w_cyc) || cyc.w_cyc < 0.25) return null;
+    const regime = cyc.regime === "cyclical" ? "Cyclical" : cyc.regime === "inflection" ? "Inflection" : "Semi-cyclical";
+    const phase = cyc.phase === "peak" ? "Peak" : cyc.phase === "trough" ? "Trough" : cyc.phase === "mid" ? "Mid-cycle" : "";
+    const parts = [];
+    if (isNum(cyc.m_10y) && isNum(cyc.m_ntm)) parts.push(`10Y median margin ${(cyc.m_10y * 100).toFixed(0)}% → NTM ${(cyc.m_ntm * 100).toFixed(0)}%`);
+    if (isNum(cyc.rev_vs_trend)) parts.push(`NTM rev ${cyc.rev_vs_trend.toFixed(2)}× 10Y trend`);
+    parts.push(`cycle weight ${Math.round(cyc.w_cyc * 100)}%`);
+    const cls = cyc.phase === "peak" ? "cycle-badge cycle-peak"
+      : cyc.phase === "trough" ? "cycle-badge cycle-trough" : "cycle-badge";
+    return el("span", { class: cls, title: `Mid-cycle normalized ROI (${parts.join(" · ")})` },
+      phase ? `${regime} · ${phase}` : regime);
+  }
+
   const GROWTH_HINT = "Forward: analysts' 5-year EPS growth estimate, the growth in the PEG";
   const TREND_HINT = "Trailing: slope of the last 5 annual EPS values (the newest is the last 12 months) over time, "
     + "÷ their mean |EPS|, per year. Fewer years when the company has less EPS history";
@@ -233,7 +256,7 @@
       return;
     }
     put(card, 
-      el("h2", { text: "Valuation (PEG)" }),
+      el("h2", { text: `Valuation (${regimeTitle(st.cycle)})` }),
       el("div", { class: "peg-hero" },
         el("div", {},
           el("div", { class: "peg-num", text: fx(st.PEG, 2) }),
@@ -247,7 +270,9 @@
         ...(st.trend_years ? [[`${st.trend_years}Y Trend (trl)`, st.display.Trend, null, TREND_HINT]] : []),
         ["Dev (SD)", fx(st.Dev_SD, 2), st.Dev_SD < 0 ? "green" : "red"],
       ]),
-      el("h3", { class: "sub-h", text: "5Y ROI projection" + (st.div_yield >= 0.05 ? ` · incl. ${fx(st.div_yield, 1)}% dividend` : "") }),
+      el("div", { class: "roi-head" },
+        el("h3", { class: "sub-h", text: "5Y ROI projection" + (st.div_yield >= 0.05 ? ` · incl. ${fx(st.div_yield, 1)}% dividend` : "") }),
+        cycleBadge(st.cycle)),
       roiBars(st),
       el("div", { class: "chart-slot", id: "chart-slot" }, chartButton()),
       (window.LynchDCF || window.LynchLazy) ? el("div", { class: "dcf-slot", id: "dcf-slot" }, dcfButton()) : null,
@@ -283,7 +308,7 @@
       return;
     }
     const { ticker, url, preview } = S.chart;
-    const alt = `${ticker} PEG valuation deviation chart: bell curve of the 5-year PEG history with today's position, stats, income grade and credit rating`;
+    const alt = `${ticker} valuation chart: bell curve of the 5-year PEG history with today's position, stats, income grade and credit rating`;
     slot.replaceChildren(el("button", { type: "button", class: "btn-primary btn-chart", onclick: () => openLightbox(preview, alt, `${ticker}_valuation.png`, url) }, "View chart"));
   }
 

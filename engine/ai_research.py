@@ -471,19 +471,28 @@ class LynchPinResearcher:
             eps_path = (f"EPS compounds at {avg_growth:.1f}%/yr for 5 years (growth fading from "
                         f"{d['5YGrowth']} to {terminal_growth:.1f}%)" if decay < 1
                         else f"EPS compounds at {d['5YGrowth']}/yr for 5 years")
+            cyc = d.get('Cycle')
+            div = str(d.get('DivYield') or '0%')
+            div_num = float(div.rstrip('%')) if div.rstrip('%').replace('.', '', 1).isdigit() else 0.0
+            if isinstance(cyc, dict) and (cyc.get('w_cyc') or 0) >= 0.25 and cyc.get('base_sc'):
+                from engine.cyclical_roi import describe_cyclical_base_math
+                base_val = float(str(d['Base']).replace('%', ''))
+                base_math = describe_cyclical_base_math(base_val, float(d['FwdPE']), div_num, cyc, cyc['base_sc'])
+            else:
+                base_math = (
+                    f"{eps_path}, terminal growth decays to {terminal_growth:.1f}% (decay {decay}), "
+                    f"terminal PEG {t_peg:.2f} × {terminal_growth:.1f}% = {implied_pe:.0f}x implied PE. "
+                    f"Current FwdPE is {d['FwdPE']}x → re-rates to {implied_pe:.0f}x at maturity."
+                )
             line = (
                 f"- {d['Ticker']}{w_tag}: PE {d['PE']}, FwdPE {d['FwdPE']}, 2YFwd {d['2YFwd']}, "
                 f"Growth {d['5YGrowth']}"
                 + (f" (trailing {d['TrendYears']}Y EPS trend {d['Trend']}/yr)" if d.get('TrendYears') else "")
                 + f", PEG {d['PEG']} (Hist Mean: {d['Mean']}, Dev: {d['Dev_SD']} SD). "
                 f"ROI Projections: Bull {d['Bull']}, Base {d['Base']}, Bear {d['Bear']}. "
-                f"Base ROI math: {eps_path}, "
-                f"terminal growth decays to {terminal_growth:.1f}% (decay {decay}), "
-                f"terminal PEG {t_peg:.2f} × {terminal_growth:.1f}% = {implied_pe:.0f}x implied PE. "
-                f"Current FwdPE is {d['FwdPE']}x → re-rates to {implied_pe:.0f}x at maturity."
+                f"Base ROI math: {base_math}"
             )
-            div = str(d.get('DivYield') or '0%')
-            if div.rstrip('%').replace('.', '', 1).isdigit() and float(div.rstrip('%')) >= 0.05:
+            if div_num >= 0.05 and not (isinstance(cyc, dict) and (cyc.get('w_cyc') or 0) >= 0.25):
                 line += f" The ROIs include its {div} dividend yield (total return = price return + dividends)."
             if grader_data and ticker in grader_data:
                 line += "\n" + LynchPinResearcher._format_grader(grader_data[ticker])

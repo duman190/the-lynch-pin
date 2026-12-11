@@ -212,6 +212,27 @@ def test_profile_keeps_only_usable_values():
     assert p["summary"].startswith("The Coca-Cola Company") and p["payout_ratio"] == 0.6246
 
 
+def test_cyclical_quick_overview_and_scan_brief(msft):
+    from ui.llm import portal_data
+    d = copy.deepcopy(msft)
+    d["ticker"] = "MU"
+    d["stats"].update(
+        FwdPE=8.5, Base=21.6, Bear=-4.0, Bull=33.3,
+        cycle={
+            "regime": "cyclical", "phase": "peak", "w_cyc": 0.91, "m_10y": 0.14, "m_ntm": 0.64,
+            "rev_vs_trend": 5.3,
+            "base_sc": {"rev_growth": -6.6, "eps_growth": -8.0, "net_margin": 39.2, "shares": -6.4, "pe": 15.7},
+        },
+    )
+    q = quick.quick_overview(d)
+    assert "Cyclical · Peak normalized model" in q["reverse_dcf"]
+    assert "share buybacks" in q["reverse_dcf"]
+    peak_flags = [f for f in q["stomach_test"] if f["text"].startswith("Cycle peak:")]
+    assert len(peak_flags) == 1 and peak_flags[0]["level"] == "watch"
+    brief = portal_data(d)
+    assert "Reverse DCF: Cyclical · Peak normalized model" in brief
+
+
 # ── ↻ Refresh off ───────────────────────────────────────────────────────────
 def test_refresh_off_keeps_serving_the_cached_analysis(settings):
     jm = JobManager(settings, analyzer=TickerAnalyzer(settings, backends=fakes.backends()), store=DayStore(),

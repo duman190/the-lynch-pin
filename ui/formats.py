@@ -50,11 +50,17 @@ def format_stats(row):
     """Engine row → numbers (for bars/badges) plus the display strings the charts use."""
     peg, mean, dev = _num(row.get("PEG")), _num(row.get("Mean")), _num(row.get("Dev_SD"))
     sd = abs((peg - mean) / dev) if (peg is not None and mean is not None and dev) else None
-    return {
+    bull, base, bear = _pct(row.get("Bull")), _pct(row.get("Base")), _pct(row.get("Bear"))
+    div_y = _pct(row.get("DivYield"))
+    weighted = None
+    if None not in (bull, base, bear):
+        from engine.cyclical_roi import weighted_roi
+        weighted = round(weighted_roi({"bear": bear, "base": base, "bull": bull}, div_y or 0.0), 1)
+    out = {
         "PE": _num(row.get("PE")), "FwdPE": _num(row.get("FwdPE")), "2YFwd": _num(row.get("2YFwd")),
         "growth_pct": _pct(row.get("5YGrowth")), "PEG": peg, "Mean": mean, "SD": sd, "Dev_SD": dev,
-        "Bull": _pct(row.get("Bull")), "Base": _pct(row.get("Base")), "Bear": _pct(row.get("Bear")),
-        "div_yield": _pct(row.get("DivYield")),  # cash dividend yield, already included in Bull / Base / Bear
+        "Bull": bull, "Base": base, "Bear": bear, "weighted_roi": weighted,
+        "div_yield": div_y,  # cash dividend yield, already included in Bull / Base / Bear
         # trailing EPS trend (%/yr) and the years of EPS behind it; None for rows from before it
         "trend_pct": _pct(row.get("Trend")), "trend_years": _trend_years(row),
         "display": {k: str(row.get(k)) for k in ("5YGrowth", "Trend", "Bull", "Base", "Bear")},
@@ -63,6 +69,9 @@ def format_stats(row):
         "history": "unavailable" if (dev == 0 and peg is not None and mean is not None and abs(peg - mean) < 1e-9)
         else "ok",
     }
+    if isinstance(row.get("Cycle"), dict) and row["Cycle"].get("regime"):
+        out["cycle"] = row["Cycle"]
+    return out
 
 
 def format_income(g):

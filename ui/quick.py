@@ -180,6 +180,26 @@ def _reverse_dcf(d):
     """(the reverse-DCF text, its verdict, the verdict's reason), or Nones."""
     st = d.get("stats") or {}
     base, fwd = _num(st.get("Base")), _num(st.get("FwdPE"))
+    cyc = st.get("cycle")
+    if base is not None and fwd and isinstance(cyc, dict) and (cyc.get("w_cyc") or 0) >= 0.25 and cyc.get("base_sc"):
+        from engine.cyclical_roi import describe_cyclical_base_math
+        div = _num(st.get("div_yield")) or 0.0
+        bs = cyc["base_sc"]
+        out = [describe_cyclical_base_math(base, fwd, div, cyc, bs)]
+        change = (bs["pe"] / fwd - 1) * 100
+        bear = _num(st.get("Bear"))
+        if bear is not None and bear < -5.0:
+            verdict, why = "stretch", "cyclical downside in a glut (negative bear case) — size for drawdowns"
+        elif change > 60 and bs["eps_growth"] < -5:
+            verdict, why = "achievable", "depends on multiple expanding as peak earnings normalize"
+        elif base >= RULES["base_roi"]:
+            verdict, why = "achievable", "normalized margin and FCF buybacks carry the return"
+        else:
+            verdict, why = "stretch", "mid-cycle normalization leaves limited upside from today's price"
+        out.append(f"Assumptions: {VERDICT_WORDS[verdict]} — {why}.")
+        if base < RULES["base_roi"]:
+            out.append(f"Even if they hold, the base return trails the ~{RULES['base_roi']:.0f}%/yr hurdle.")
+        return " ".join(out), verdict, why
     math = implied_terminal_pe(st) if base is not None and fwd else None
     if math is None:
         return None, None, None
@@ -267,6 +287,11 @@ def _flags(d):
             add("high", f"Base ROI {base:.1f}%/yr is below the ~{r['base_roi']:.0f}% hurdle: an index fund may do as well.")
         if bear is not None and bear < 0:
             add("high", f"Bear case loses money: {bear:.1f}%/yr over 5 years.")
+        cyc = st.get("cycle")
+        if isinstance(cyc, dict) and cyc.get("phase") == "peak" and (cyc.get("w_cyc") or 0) >= 0.40:
+            m10, mntm = (cyc.get("m_10y") or 0) * 100, (cyc.get("m_ntm") or 0) * 100
+            add("watch", f"Cycle peak: NTM net margin ({mntm:.0f}%) sits well above its 10Y median ({m10:.0f}%) — "
+                         f"ROIs are mid-cycle normalized; size for cyclical drawdowns.")
     inc, items = d.get("income") or {}, _items(d)
     rev = _num((items.get("Revenue") or {}).get("growth"))
     if rev is not None and rev < 0:

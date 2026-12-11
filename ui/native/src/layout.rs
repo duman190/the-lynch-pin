@@ -553,8 +553,8 @@ impl<'a> Builder<'a> {
             title: (ax.x0, ax.y1 + self.pt(TITLE_PAD)),
             xlabel: (ax.x0 + ax.w() / 2.0, bottom - self.pt(LABEL_PAD)),
             ticks,
-            left: (ax.x0 + 0.02 * ax.w(), ax.y0 + 1.02 * ax.h()),
-            right: (ax.x0 + 0.98 * ax.w(), ax.y0 + 1.09 * ax.h()),
+            left: (ax.x0 + 0.012 * ax.w(), ax.y0 + 1.045 * ax.h()),
+            right: (ax.x0 + 0.988 * ax.w(), ax.y0 + 1.098 * ax.h()),
             badge: (ax.x(self.chart.peg), ax.y(self.marker_h * 1.12)),
         }
     }
@@ -584,7 +584,7 @@ impl<'a> Builder<'a> {
             let d = self.decor(&ax)?;
             let an = self.anchors(&ax, &d);
             let tb = self.tight_bounds(&ax, &d, &an);
-            let pad = self.pt(1.08 * FONT_SIZE);
+            let pad = self.pt(0.54 * FONT_SIZE);
             let left = (ax.x0 - tb.x0).max(0.0) + pad;
             let right = (tb.x1 - ax.x1).max(0.0) + pad;
             let top = (tb.y1 - ax.y1).max(0.0) + pad;

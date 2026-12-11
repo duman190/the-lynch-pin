@@ -28,10 +28,17 @@
   ];
   const LIMIT = { rev_growth: [-90, 500], eps_growth: [-90, 500], net_margin: [0, 100], fcf_margin: [-100, 100],
     shares: [-50, 50], pe: [0, 1000], pfcf: [0, 1000] };
+  const PRESETS = [["blended", "Blended"], ["midcycle", "Mid-Cycle"], ["peg", "PEG"]];
   const D = { data: null, sym: "", a: null, pre: null, in: null, res: null, pick: "base", inputs: {}, cells: {},
-    ro: null, geo: null, raf: 0 };
+    wCells: {}, weights: { bear: 25, base: 50, bull: 25 }, preset: null, ro: null, geo: null, raf: 0 };
   const isNum = (v) => typeof v === "number" && Number.isFinite(v);
   const copy = (o) => JSON.parse(JSON.stringify(o));
+  const defaultWeights = () => {
+    const w = D.data && D.data.weights;
+    return (w && isNum(w.bear) && isNum(w.base) && isNum(w.bull))
+      ? { bear: w.bear, base: w.base, bull: w.bull }
+      : { bear: 25, base: 50, bull: 25 };
+  };
 
   /* ── formatting ─────────────────────────────────────────────────────────── */
   const fmtIn = (v) => (isNum(v) ? String(+v.toFixed(1)) : "");
@@ -159,10 +166,15 @@
     if (k === "eps_growth") { s.net_margin = marginOf(s); show(sc, "net_margin"); }
     else if (k === "net_margin" || k === "rev_growth" || k === "shares") { s.eps_growth = epsFromMargin(s); show(sc, "eps_growth"); }
     inp.classList.toggle("edited", edited(sc, k));
+    setActivePreset(null);
     update();
   }
 
   const edited = (sc, k) => Math.abs(D.in[sc][k] - D.pre[sc][k]) > 1e-6;
+  const weightsEdited = () => {
+    const dw = defaultWeights();
+    return SC.some((s) => Math.abs((D.weights[s] || 0) - dw[s]) > 1e-6);
+  };
 
   /** Writes one input's value (not the one being typed in) and its edited mark. */
   function show(sc, k) {
@@ -173,10 +185,216 @@
     inp.classList.toggle("edited", edited(sc, k));
   }
 
-  function reset() {
-    D.in = copy(D.pre);
+  function setActivePreset(key) {
+    D.preset = key;
+    const bar = $("#dcf-presets");
+    if (!bar) return;
+    bar.querySelectorAll(".dcf-preset-btn").forEach((b) => b.setAttribute("aria-checked", String(b.dataset.preset === key)));
+  }
+
+  function applyPreset(key) {
+    const src = D.data && D.data.presets && D.data.presets[key];
+    if (!src) return;
+    D.in = copy(src);
+    setActivePreset(key);
     for (const s of SC) for (const [k] of ROWS) show(s, k);
     update();
+  }
+
+  function reset() {
+    D.in = copy(D.pre);
+    D.weights = defaultWeights();
+    setActivePreset(D.data && D.data.presets ? "blended" : null);
+    for (const s of SC) for (const [k] of ROWS) show(s, k);
+    update();
+  }
+
+  /* ── presets, probability-weighted summary, and JSON paste ──────────────── */
+  function presetBar() {
+    const presets = D.data && D.data.presets;
+    const keys = presets ? PRESETS.filter(([k]) => presets[k]) : [];
+    if (keys.length < 2) return null;
+    const cyc = D.data.cycle;
+    let meta = null;
+    if (cyc && isNum(cyc.w_cyc)) {
+      const reg = cyc.regime === "cyclical" ? "Cyclical" : cyc.regime === "inflection" ? "Inflection" : "Semi-cyclical";
+      const ph = cyc.phase === "peak" ? "Peak" : cyc.phase === "trough" ? "Trough" : "Mid-cycle";
+      const bits = [`${reg} · ${ph}`, `${Math.round(cyc.w_cyc * 100)}% cycle weight`];
+      if (isNum(cyc.m_10y) && isNum(cyc.m_ntm)) bits.push(`10Y margin ${(cyc.m_10y * 100).toFixed(0)}% → NTM ${(cyc.m_ntm * 100).toFixed(0)}%`);
+      if (isNum(cyc.rev_vs_trend) && Math.abs(cyc.rev_vs_trend - 1) >= 0.2) bits.push(`rev ${cyc.rev_vs_trend.toFixed(1)}× trend`);
+      meta = el("span", { class: "dcf-cycle-meta" }, bits.join(" · "));
+    }
+    return el("div", { class: "dcf-presets-row" },
+      el("div", { class: "dcf-pick", id: "dcf-presets", role: "radiogroup", "aria-label": "Scenario preset" },
+        el("span", { class: "dcf-pick-lab" }, "Preset"),
+        keys.map(([k, lab]) => el("button", {
+          type: "button", role: "radio", class: "dcf-chip dcf-preset-btn", "data-preset": k,
+          "aria-checked": String(D.preset === k),
+          title: k === "blended" ? "Engine blend of mid-cycle and PEG"
+            : k === "midcycle" ? "100% mid-cycle normalized margins, trend revenue, and buybacks"
+            : "Pure GARP PEG reverse DCF baseline",
+          onclick: () => applyPreset(k),
+        }, lab))),
+      meta);
+  }
+
+  function weightedBar() {
+    D.wCells = {};
+    const metric = (key, lab, title) => {
+      const val = el("div", { class: "dcf-w-val" }, "–");
+      D.wCells[key] = val;
+      return el("div", { class: "dcf-w-item", title }, el("span", { class: "dcf-w-lab" }, lab), val);
+    };
+    return el("div", { class: "dcf-weighted", "aria-label": "Probability-weighted 5-year result" },
+      el("div", { class: "dcf-w-head" },
+        el("span", { class: "dcf-w-title" }, "Weighted"),
+        el("span", { class: "dcf-w-split", id: "dcf-w-split" }, `${D.weights.bear} / ${D.weights.base} / ${D.weights.bull}`)),
+      el("div", { class: "dcf-w-grid" },
+        metric("retPE", "Return / yr · P/E", "Annualised return of the probability-weighted 5-year P/E target price, dividend included"),
+        metric("retFCF", "Return / yr · P/FCF", "Annualised return of the probability-weighted 5-year P/FCF target price, dividend included"),
+        metric("ptPE", "Price in 5Y · P/E", "Probability-weighted 5-year price (Bear / Base / Bull)"),
+        metric("fvPE", "Buy below · P/E", "Price today that earns the hurdle return from the weighted 5-year target")));
+  }
+
+  function currentJson() {
+    const out = {};
+    for (const s of SC) {
+      const sc = D.in[s];
+      out[s] = {
+        rev_growth: +sc.rev_growth.toFixed(1),
+        net_margin: +sc.net_margin.toFixed(1),
+        fcf_margin: +sc.fcf_margin.toFixed(1),
+        shares: +sc.shares.toFixed(1),
+        pe: +sc.pe.toFixed(1),
+        pfcf: +sc.pfcf.toFixed(1),
+      };
+    }
+    out.weights = [D.weights.bear, D.weights.base, D.weights.bull];
+    return JSON.stringify(out, null, 2);
+  }
+
+  function pasteNum(v) {
+    if (typeof v === "number") return Number.isFinite(v) ? v : NaN;
+    if (typeof v === "string") {
+      const clean = v.trim().replace(/[×x%]$/i, "").replace(",", ".");
+      return clean ? Number(clean) : NaN;
+    }
+    return NaN;
+  }
+
+  function applyPastedJson() {
+    const ta = $("#dcf-paste-text"), err = $("#dcf-paste-err");
+    if (!ta || !err) return;
+    let text = String(ta.value || "").trim();
+    text = text.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
+    const firstBrace = text.indexOf("{"), lastBrace = text.lastIndexOf("}");
+    if (firstBrace >= 0 && lastBrace > firstBrace) text = text.slice(firstBrace, lastBrace + 1);
+    let parsed;
+    try { parsed = JSON.parse(text); }
+    catch (_) { err.textContent = "Could not parse JSON — paste a {...} block with bear / base / bull."; return; }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      err.textContent = "Expected a JSON object with bear, base, and/or bull keys."; return;
+    }
+    const lower = {};
+    for (const [k, v] of Object.entries(parsed)) lower[k.toLowerCase()] = v;
+    const nextIn = copy(D.in);
+    let appliedScenarios = 0;
+    const keys = ["rev_growth", "eps_growth", "net_margin", "fcf_margin", "shares", "pe", "pfcf"];
+    for (const s of SC) {
+      const raw = lower[s];
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+      const sc = nextIn[s];
+      const given = new Set();
+      for (const k of keys) {
+        if (!(k in raw)) continue;
+        const v = pasteNum(raw[k]);
+        const [lo, hi] = LIMIT[k];
+        if (!Number.isFinite(v) || v <= lo || v >= hi) {
+          err.textContent = `Invalid ${s}.${k}: must be between ${lo} and ${hi}.`;
+          return;
+        }
+        sc[k] = v;
+        given.add(k);
+      }
+      if (given.size === 0) continue;
+      if (given.has("net_margin")) {
+        const g = epsFromMargin(sc);
+        if (!Number.isFinite(g) || g <= LIMIT.eps_growth[0] || g >= LIMIT.eps_growth[1]) {
+          err.textContent = `Implied ${s}.eps_growth is out of range for those margins/growth.`;
+          return;
+        }
+        sc.eps_growth = g;
+      } else if (given.has("eps_growth")) {
+        const m = marginOf(sc);
+        if (Number.isFinite(m) && m > LIMIT.net_margin[0] && m < LIMIT.net_margin[1]) sc.net_margin = m;
+      } else if (given.has("rev_growth") || given.has("shares")) {
+        sc.eps_growth = epsFromMargin(sc);
+      }
+      appliedScenarios++;
+    }
+    let nextW = copy(D.weights);
+    if ("weights" in lower && lower.weights) {
+      const wRaw = lower.weights;
+      let wb, wm, wu;
+      if (Array.isArray(wRaw) && wRaw.length === 3) [wb, wm, wu] = wRaw.map(pasteNum);
+      else if (typeof wRaw === "object") [wb, wm, wu] = [pasteNum(wRaw.bear), pasteNum(wRaw.base), pasteNum(wRaw.bull)];
+      if (isNum(wb) && isNum(wm) && isNum(wu) && wb >= 0 && wm >= 0 && wu >= 0 && (wb + wm + wu) > 0) {
+        const scale = (wb + wm + wu) <= 1.05 ? 100 : 1;
+        nextW = { bear: Math.round(wb * scale), base: Math.round(wm * scale), bull: Math.round(wu * scale) };
+      } else {
+        err.textContent = "Invalid weights: use [25, 50, 25] or {bear, base, bull}.";
+        return;
+      }
+    }
+    if (!appliedScenarios) {
+      err.textContent = "No valid bear / base / bull fields found in JSON.";
+      return;
+    }
+    D.in = nextIn;
+    D.weights = nextW;
+    setActivePreset(null);
+    for (const s of SC) for (const [k] of ROWS) show(s, k);
+    err.textContent = "";
+    togglePaste(false);
+    update();
+  }
+
+  function togglePaste(force) {
+    const panel = $("#dcf-paste-panel");
+    if (!panel) return;
+    const openNow = typeof force === "boolean" ? force : panel.hidden;
+    panel.hidden = !openNow;
+    const btn = $("#dcf-paste");
+    if (btn) btn.setAttribute("aria-expanded", String(openNow));
+    if (openNow) {
+      const err = $("#dcf-paste-err");
+      if (err) err.textContent = "";
+      const ta = $("#dcf-paste-text");
+      if (ta) ta.focus();
+    }
+  }
+
+  function pastePanel() {
+    const copyBtn = el("button", { type: "button", class: "btn-ghost dcf-paste-sm", onclick: async () => {
+      const ok = typeof copyText === "function" ? await copyText(currentJson())
+        : (navigator.clipboard ? await navigator.clipboard.writeText(currentJson()).then(() => true, () => false) : false);
+      const err = $("#dcf-paste-err");
+      if (err) err.textContent = ok ? "Current DCF copied as JSON." : "Clipboard blocked by browser.";
+    } }, "Copy current");
+    return el("div", { class: "dcf-paste-panel", id: "dcf-paste-panel", hidden: true },
+      el("div", { class: "dcf-paste-head" },
+        el("span", { class: "dcf-paste-lab" }, "Paste AI DCF JSON (bear / base / bull, optional weights)"),
+        copyBtn),
+      el("textarea", {
+        id: "dcf-paste-text", class: "dcf-paste-text", rows: "5", spellcheck: "false",
+        "aria-label": "DCF scenarios JSON",
+        placeholder: '{"bear":{"rev_growth":-15,"net_margin":30,"fcf_margin":18,"shares":-5,"pe":14,"pfcf":20},"base":{"rev_growth":-9,"net_margin":40,"fcf_margin":28,"shares":-10,"pe":16,"pfcf":25},"bull":{"rev_growth":-5,"net_margin":55,"fcf_margin":43,"shares":-10,"pe":13,"pfcf":18},"weights":[25,50,25]}',
+      }),
+      el("div", { class: "dcf-paste-foot" },
+        el("span", { class: "dcf-paste-err", id: "dcf-paste-err", role: "status" }),
+        el("div", { class: "dcf-paste-acts" },
+          el("button", { type: "button", class: "btn-ghost dcf-paste-sm", onclick: () => togglePaste(false) }, "Cancel"),
+          el("button", { type: "button", class: "btn-primary dcf-paste-sm", onclick: applyPastedJson }, "Apply"))));
   }
 
   function setCell(td, text, cls, sub, title) {
@@ -203,7 +421,28 @@
       setCell(c.ni[s], money(r.ni[YEARS]), "");
       setCell(c.fcf[s], money(r.fcf[YEARS]), "");
     }
-    const any = SC.some((s) => ROWS.some(([k]) => edited(s, k)));
+    // Probability-weighted 5-year expected outcome
+    const w = D.weights, wSum = (w.bear || 0) + (w.base || 0) + (w.bull || 0);
+    const splitEl = $("#dcf-w-split");
+    if (splitEl) splitEl.textContent = `${w.bear} / ${w.base} / ${w.bull}`;
+    if (wSum > 0 && D.wCells.retPE) {
+      const want = D.in.base.desired;
+      const retCls = (v) => (v >= want ? "green" : v < 0 ? "red" : "dcf-amber");
+      const wPtPE = SC.reduce((acc, s) => acc + (w[s] / wSum) * Math.max(0, isNum(D.res[s].ptPE) ? D.res[s].ptPE : 0), 0);
+      const wRetPE = wPtPE > 0 ? ((wPtPE / px) ** (1 / YEARS) - 1) * 100 + D.a.div : -100;
+      const allFcf = SC.every((s) => isNum(D.res[s].ptFCF));
+      const wPtFCF = allFcf ? SC.reduce((acc, s) => acc + (w[s] / wSum) * Math.max(0, D.res[s].ptFCF), 0) : NaN;
+      const wRetFCF = isNum(wPtFCF) && wPtFCF > 0 ? ((wPtFCF / px) ** (1 / YEARS) - 1) * 100 + D.a.div : NaN;
+      const disc = 1 + (want - D.a.div) / 100;
+      const wFvPE = wPtPE > 0 && disc > 0 ? wPtPE / disc ** YEARS : NaN;
+      const wGap = isNum(wFvPE) ? (wFvPE / px - 1) * 100 : NaN;
+      setCell(D.wCells.retPE, pct(wRetPE), `dcf-w-val ${retCls(wRetPE)}`);
+      setCell(D.wCells.retFCF, pct(wRetFCF), `dcf-w-val ${isNum(wRetFCF) ? retCls(wRetFCF) : ""}`);
+      setCell(D.wCells.ptPE, priceR(wPtPE), "dcf-w-val");
+      setCell(D.wCells.fvPE, priceR(wFvPE), `dcf-w-val ${isNum(wGap) ? (wGap >= 0 ? "green" : "red") : ""}`,
+        isNum(wGap) ? [signedPct(wGap), wide(" vs now")] : null);
+    }
+    const any = SC.some((s) => ROWS.some(([k]) => edited(s, k))) || weightsEdited();
     const btn = $("#dcf-reset");
     if (btn) btn.disabled = !any;
     schedule();
@@ -409,9 +648,20 @@
   }
 
   function note() {
-    const d = D.data, a = D.a, e = d.engine;
+    const d = D.data, a = D.a, e = d.engine, c = d.cycle;
     const exit = d.labels[d.labels.length - 1], first = d.labels[0];
     const rev = a.rev_source === "consensus" ? "the NTM consensus revenue" : "the trailing revenue (no consensus revenue)";
+    if (c && isNum(c.w_cyc) && c.w_cyc >= 0.25) {
+      const reg = c.regime === "cyclical" ? "cyclical" : c.regime === "inflection" ? "margin-inflection" : "semi-cyclical";
+      const wPct = Math.round(c.w_cyc * 100);
+      const revNote = isNum(c.rev_vs_trend) ? ` and NTM revenue is ${c.rev_vs_trend.toFixed(2)}× its 10Y trend` : "";
+      return el("p", { class: "dcf-note" },
+        `Prefilled with the engine's cycle-adjusted blend (${wPct}% mid-cycle / ${100 - wPct}% PEG): ${reg} (${c.phase || "mid-cycle"}), `
+        + `10Y median net margin ${pct(c.m_10y * 100, 0)} vs NTM ${pct(c.m_ntm * 100, 0)}${revNote}. Bear reverts toward the 10Y trend and median margin, `
+        + `Base normalizes partway with FCF-funded buybacks, and Bull holds elevated margins at a compressed exit P/E. Switch presets above to compare `
+        + `Mid-Cycle vs pure PEG, or edit any cell. Exit is year 5 (${exit}), from ${rev} (${first}); returns include the ${pct(a.div)} dividend yield. `
+        + `Totals in ${d.fin_currency}, per share in ${d.currency}. Not financial advice.`);
+    }
     return el("p", { class: "dcf-note" },
       `Base is the reverse DCF: EPS compounds at the engine's ${pct(d.scenarios.base.eps_growth)}/yr (its ${pct(e.growth)} 5Y estimate fading to the terminal growth, as one rate) `
       + `from the NTM consensus ${price(a.eps)} (${first}) and exits at its terminal forward P/E. The engine's bear and bull cases change only the exit PEG, `
@@ -423,13 +673,18 @@
   function render() {
     D.inputs = {};
     const body = $("#dcf-body");
-    body.replaceChildren(
+    const kids = [
+      pastePanel(),
+      presetBar(),
       table(),
+      weightedBar(),
       el("div", { class: "dcf-tools" }, pickChips(), legend()),
       el("div", { class: "dcf-chart", id: "dcf-chart" },
         el("canvas", { id: "dcf-canvas", role: "img", "aria-label": "Revenue, EPS and free cash flow by year" }),
         el("div", { class: "dcf-tip", id: "dcf-tip", hidden: true, "aria-hidden": "true" })),
-      note());
+      note(),
+    ].filter(Boolean);
+    body.replaceChildren(...kids);
     const cv = $("#dcf-canvas");
     cv.addEventListener("pointermove", tip);
     cv.addEventListener("pointerdown", tip);
@@ -450,9 +705,14 @@
     D.a = dcf.anchors;
     D.pre = copy(dcf.scenarios);
     D.in = copy(dcf.scenarios);
+    D.weights = defaultWeights();
+    D.preset = dcf.presets ? "blended" : null;
     D.pick = "base";
     $("#dcf-title").textContent = `$${sym} DCF model`;
-    $("#dcf-sub").textContent = `Prefilled with the engine's 5Y bear / base / bull cases at ${price(D.a.price)} · edit any white cell`;
+    const subMode = dcf.cycle && dcf.cycle.w_cyc >= 0.25 ? "cycle-adjusted" : "5Y";
+    $("#dcf-sub").textContent = `Prefilled with the engine's ${subMode} bear / base / bull cases at ${price(D.a.price)} · edit any white cell`;
+    const pasteBtn = $("#dcf-paste");
+    if (pasteBtn) pasteBtn.setAttribute("aria-expanded", "false");
     if (!dlg.open && typeof dlg.showModal === "function") dlg.showModal();
     render();
     $("#dcf-body").scrollTop = 0;
@@ -463,6 +723,8 @@
     if (!dlg) return;
     $("#dcf-close").addEventListener("click", () => dlg.close());
     $("#dcf-reset").addEventListener("click", reset);
+    const pasteBtn = $("#dcf-paste");
+    if (pasteBtn) pasteBtn.addEventListener("click", () => togglePaste());
     dlg.addEventListener("click", (e) => { if (e.target === dlg) dlg.close(); });
     dlg.addEventListener("close", () => { if (D.ro) { D.ro.disconnect(); D.ro = null; } });
   }

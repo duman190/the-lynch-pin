@@ -157,7 +157,7 @@
   }
 
   function post(p, scan, tickers, i, n) {
-    const alt = p.ticker ? `${p.ticker} PEG valuation deviation chart` : `${scan.title} scan chart`;
+    const alt = p.ticker ? `${p.ticker} valuation chart` : `${scan.title} scan chart`;
     const name = p.image ? decodeURIComponent(p.image.full.split("/").pop().split("?")[0]) : null;
     return el("li", { class: "x-post" },
       el("div", { class: "x-rail" },

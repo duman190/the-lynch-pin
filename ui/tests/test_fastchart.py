@@ -23,6 +23,8 @@ CASES = {
                  INCOME, None, dict(TECH, accumulation_zone=None), EDGE),
     "credit only": (dict(MSFT_ROW, Ticker="CRD", PEG=-0.4, Mean=0.6, Dev_SD=-1.25), None, CREDIT, TECH, None),
     "zero z": (dict(MSFT_ROW, Ticker="ZERO", PEG=1.5, Mean=1.5, Dev_SD=0), INCOME, CREDIT, None, None),
+    "cyclical": (dict(MSFT_ROW, Ticker="MU", Cycle={"regime": "cyclical", "phase": "peak", "w_cyc": 0.91}),
+                 INCOME, CREDIT, TECH, EDGE),
 }
 
 
@@ -60,7 +62,10 @@ def test_chart_text_is_the_visualizers(tmp_path, case):
 
 def test_stats_box_labels_forward_growth_and_trailing_trend():
     """5Y Growth (fwd), then the trailing trend with its years; every line 24 wide (right-aligned values)."""
-    box = fastchart.chart_text(*CASES["full"])["left_box"]
+    full = fastchart.chart_text(*CASES["full"])
+    assert full["title"] == "MSFT VALUATION (COMPOUNDER)"
+    assert fastchart.chart_text(*CASES["cyclical"])["title"] == "MU VALUATION (CYCLICAL)"
+    box = full["left_box"]
     assert "- 5Y Growth (fwd): 13.0%\n- 5Y Trend (trl):  20.0%\n" in box
     assert "- 2Y Trend (trl):  -121%" in fastchart.chart_text(*CASES["short history"])["left_box"]
     assert "Trend" not in fastchart.chart_text(*CASES["bare"])["left_box"]

@@ -988,16 +988,22 @@ class LynchPinEngine:
             base_roi = roi(base_peg) * 100 + div_yield
             bull_roi = roi(bull_peg) * 100 + div_yield
             bear_roi = roi(bear_peg) * 100 + div_yield
-            risk = growth_pct > 99 or curr_peg >= 2.5 or dev_sd == 0.0 or not curr_pe or curr_pe <= 0 or base_roi < 9.0
             # The exact (unrounded) inputs behind the three ROIs, for the portal's DCF model (ui/dcf.py)
-            self.projection = {
+            peg_proj = {
                 "price": curr_price, "growth_pct": growth_pct, "base_eps": base_eps,
                 "eps_multiple": _eps_multiple(growth_pct), "terminal_growth": terminal_growth,
                 "pegs": {"bear": bear_peg, "base": base_peg, "bull": bull_peg},
                 "roi": {"bear": bear_roi, "base": base_roi, "bull": bull_roi}, "div_yield": div_yield,
             }
+            # Smooth continuous cyclical adjustment (w_cyc = 0 for compounders/banks/IPOs -> unchanged PEG)
+            from engine.cyclical_roi import apply_cyclical_adjustment
+            self.projection = apply_cyclical_adjustment(self, peg_proj)
+            bull_roi = self.projection["roi"]["bull"]
+            base_roi = self.projection["roi"]["base"]
+            bear_roi = self.projection["roi"]["bear"]
+            risk = growth_pct > 99 or curr_peg >= 2.5 or dev_sd == 0.0 or not curr_pe or curr_pe <= 0 or base_roi < 9.0
 
-            return {
+            row = {
                 "Ticker": f"{self.symbol}*" if risk else self.symbol,
                 "PE": round(curr_pe, 1) if curr_pe else 0,
                 "FwdPE": round(fwd_pe, 1),
@@ -1013,5 +1019,16 @@ class LynchPinEngine:
                 "Bear": f"{round(bear_roi, 1)}%",
                 "DivYield": f"{round(div_yield, 1)}%",  # included in Bull / Base / Bear
             }
+            cyc = self.projection.get("cycle")
+            if isinstance(cyc, dict) and cyc.get("regime"):
+                base_sc = (self.projection.get("scenarios") or {}).get("base") if (cyc.get("w_cyc") or 0) > 0 else None
+                row["Cycle"] = {
+                    "regime": cyc["regime"], "phase": cyc.get("phase") or "", "w_cyc": cyc.get("w_cyc") or 0.0,
+                    "m_10y": cyc.get("m_10y"), "m_ntm": cyc.get("m_ntm"),
+                    "rev_vs_trend": cyc.get("rev_vs_trend"),
+                    "base_sc": {k: round(base_sc[k], 2) for k in ("rev_growth", "eps_growth", "net_margin", "shares", "pe")}
+                    if base_sc else None,
+                }
+            return row
         except Exception:
             return None
