@@ -188,14 +188,24 @@ def _reverse_dcf(d):
         out = [describe_cyclical_base_math(base, fwd, div, cyc, bs)]
         change = (bs["pe"] / fwd - 1) * 100
         bear = _num(st.get("Bear"))
+        is_cyc = cyc.get("regime") == "cyclical"
+        has_buybacks = (bs.get("shares") or 0) <= -0.5
         if bear is not None and bear < -5.0:
-            verdict, why = "stretch", "cyclical downside in a glut (negative bear case) — size for drawdowns"
+            verdict = "stretch"
+            why = ("cyclical downside in a glut (negative bear case) — size for drawdowns" if is_cyc
+                   else "meaningful downside if elevated margins compress (negative bear case)")
         elif change > 60 and bs["eps_growth"] < -5:
-            verdict, why = "achievable", "depends on multiple expanding as peak earnings normalize"
+            verdict = "achievable"
+            why = ("depends on multiple expanding as peak earnings normalize" if is_cyc
+                   else "depends on multiple holding as elevated margins normalize")
         elif base >= RULES["base_roi"]:
-            verdict, why = "achievable", "normalized margin and FCF buybacks carry the return"
+            verdict = "achievable"
+            why = ("normalized margins and FCF buybacks carry the return" if has_buybacks
+                   else "normalized margins carry the return")
         else:
-            verdict, why = "stretch", "mid-cycle normalization leaves limited upside from today's price"
+            verdict = "stretch"
+            why = ("mid-cycle normalization leaves limited upside from today's price" if is_cyc
+                   else "partial margin normalization leaves limited upside from today's price")
         out.append(f"Assumptions: {VERDICT_WORDS[verdict]} — {why}.")
         if base < RULES["base_roi"]:
             out.append(f"Even if they hold, the base return trails the ~{RULES['base_roi']:.0f}%/yr hurdle.")
@@ -288,10 +298,14 @@ def _flags(d):
         if bear is not None and bear < 0:
             add("high", f"Bear case loses money: {bear:.1f}%/yr over 5 years.")
         cyc = st.get("cycle")
-        if isinstance(cyc, dict) and cyc.get("phase") == "peak" and (cyc.get("w_cyc") or 0) >= 0.40:
+        if isinstance(cyc, dict) and (cyc.get("w_cyc") or 0) >= 0.40:
             m10, mntm = (cyc.get("m_10y") or 0) * 100, (cyc.get("m_ntm") or 0) * 100
-            add("watch", f"Cycle peak: NTM net margin ({mntm:.0f}%) sits well above its 10Y median ({m10:.0f}%) — "
-                         f"ROIs are mid-cycle normalized; size for cyclical drawdowns.")
+            if cyc.get("regime") == "cyclical" and cyc.get("phase") == "peak":
+                add("watch", f"Cycle peak (NTM margin {mntm:.0f}% vs {m10:.0f}% 10Y median): "
+                             f"ROIs are mid-cycle normalized; size for cyclical drawdowns.")
+            elif cyc.get("regime") == "inflection" and mntm > m10 + 5.0:
+                add("watch", f"Elevated margins ({mntm:.0f}% NTM vs {m10:.0f}% 10Y median): "
+                             f"ROI blends partial normalization in case competition compresses margins.")
     inc, items = d.get("income") or {}, _items(d)
     rev = _num((items.get("Revenue") or {}).get("growth"))
     if rev is not None and rev < 0:

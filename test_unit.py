@@ -2639,6 +2639,39 @@ class TestCyclicalROI(unittest.TestCase):
         self.assertEqual(c_ipo["n_yrs"], 6)
         self.assertEqual(c_ipo["w_cyc"], 0.0)
 
+        # Uninterrupted revenue growth + capex/mark-to-market dip (AMZN-like: 0 rev drops, 1 GAAP loss, big op drop)
+        amzn_revs = [136e9, 178e9, 233e9, 281e9, 386e9, 470e9, 514e9, 575e9, 638e9, 710e9]
+        amzn_ois = [4.2e9, 4.1e9, 12.4e9, 14.5e9, 22.9e9, 24.9e9, 12.2e9, 37.0e9, 68.6e9, 85.0e9]
+        amzn_nis = [2.4e9, 3.0e9, 10.1e9, 11.6e9, 21.3e9, 33.4e9, -2.7e9, 30.4e9, 59.2e9, 75.0e9]
+        c_amzn = compute_cycle_profile(self._make_gaap(yrs, amzn_revs, amzn_nis, amzn_ois),
+                                       {"sector": "Consumer Cyclical"}, 790e9, 0.12)
+        self.assertEqual((c_amzn["w_cyc"], c_amzn["regime"]), (0.0, "compounder"))
+
+        # SaaS scaling from low to high margins (CRM/NOW-like: 0 rev drops, steady sustained margin ramp)
+        crm_revs = [8.4e9, 10.5e9, 13.3e9, 17.1e9, 21.3e9, 26.5e9, 31.4e9, 34.9e9, 37.9e9, 41.5e9]
+        crm_ois = [0.1e9, 0.5e9, 0.5e9, 0.3e9, 0.5e9, 0.5e9, 1.0e9, 5.0e9, 7.2e9, 9.5e9]
+        crm_nis = [0.3e9, 0.4e9, 1.1e9, 0.1e9, 4.1e9, 1.4e9, 0.2e9, 4.1e9, 6.2e9, 8.8e9]
+        c_crm = compute_cycle_profile(self._make_gaap(yrs, crm_revs, crm_nis, crm_ois),
+                                      {"sector": "Technology"}, 46e9, 0.26)
+        self.assertEqual((c_crm["w_cyc"], c_crm["regime"]), (0.0, "compounder"))
+
+        # Single COVID-like revenue shock without a revenue boom (DIS/SBUX-like: 1 rev drop, rev_vs_trend ~ 1.0)
+        dis_revs = [55e9, 55e9, 59e9, 70e9, 65e9, 67e9, 83e9, 89e9, 91e9, 95e9]
+        dis_ois = [14e9, 14e9, 15e9, 12e9, 3.8e9, 3.7e9, 6.8e9, 9.0e9, 11.5e9, 13.0e9]
+        dis_nis = [9.4e9, 9.0e9, 12.6e9, 11.1e9, -2.9e9, 2.0e9, 3.1e9, 2.4e9, 5.0e9, 9.0e9]
+        c_dis = compute_cycle_profile(self._make_gaap(yrs, dis_revs, dis_nis, dis_ois),
+                                      {"sector": "Communication Services"}, 98e9, 0.12)
+        self.assertEqual((c_dis["w_cyc"], c_dis["regime"]), (0.0, "compounder"))
+
+        # Structural inflection (NVDA-like: 1 rev drop, severe op-margin bust, AND >1.8x rev boom + high margin)
+        nvda_revs = [6.9e9, 9.7e9, 11.7e9, 10.9e9, 16.7e9, 26.9e9, 27.0e9, 60.9e9, 130e9, 210e9]
+        nvda_ois = [1.9e9, 3.2e9, 3.8e9, 2.8e9, 4.5e9, 10.0e9, 4.2e9, 33.0e9, 81.5e9, 135e9]
+        nvda_nis = [1.7e9, 3.0e9, 4.1e9, 2.8e9, 4.3e9, 9.8e9, 4.4e9, 29.8e9, 72.9e9, 115e9]
+        c_nvda = compute_cycle_profile(self._make_gaap(yrs, nvda_revs, nvda_nis, nvda_ois),
+                                       {"sector": "Technology"}, 420e9, 0.55)
+        self.assertEqual((c_nvda["regime"], c_nvda["phase"]), ("inflection", "elevated"))
+        self.assertGreaterEqual(c_nvda["w_cyc"], 0.35)
+
     def test_peak_and_trough_cyclical_normalization_and_endogenous_buybacks(self):
         from types import SimpleNamespace
         from engine.cyclical_roi import (

@@ -225,12 +225,35 @@ def test_cyclical_quick_overview_and_scan_brief(msft):
         },
     )
     q = quick.quick_overview(d)
+    d["quick"] = q
     assert "Cyclical · Peak normalized model" in q["reverse_dcf"]
     assert "share buybacks" in q["reverse_dcf"]
-    peak_flags = [f for f in q["stomach_test"] if f["text"].startswith("Cycle peak:")]
+    peak_flags = [f for f in q["stomach_test"] if f["text"].startswith("Cycle peak")]
     assert len(peak_flags) == 1 and peak_flags[0]["level"] == "watch"
     brief = portal_data(d)
     assert "Reverse DCF: Cyclical · Peak normalized model" in brief
+    assert "Cycle peak (NTM margin 64% vs 14% 10Y median)" in brief
+
+    # Margin-inflection stock (NVDA-like): NO "Cycle peak" warning; framed as margin durability instead
+    d_inf = copy.deepcopy(msft)
+    d_inf["ticker"] = "NVDA"
+    d_inf["stats"].update(
+        FwdPE=10.0, Base=40.0, Bear=20.0, Bull=46.0,
+        cycle={
+            "regime": "inflection", "phase": "elevated", "w_cyc": 0.40, "m_10y": 0.33, "m_ntm": 0.55,
+            "rev_vs_trend": 3.5,
+            "base_sc": {"rev_growth": 23.0, "eps_growth": 23.0, "net_margin": 50.0, "shares": -1.7, "pe": 16.4},
+        },
+    )
+    q_inf = quick.quick_overview(d_inf)
+    d_inf["quick"] = q_inf
+    assert "Margin-inflection model" in q_inf["reverse_dcf"]
+    assert "cycle" not in q_inf["reverse_dcf"].lower()
+    assert not any("cycle peak" in f["text"].lower() for f in q_inf["stomach_test"])
+    assert any(f["text"].startswith("Elevated margins (55% NTM vs 33% 10Y median)") for f in q_inf["stomach_test"])
+    brief_inf = portal_data(d_inf)
+    assert "Cycle peak" not in brief_inf
+    assert "Elevated margins (55% NTM vs 33% 10Y median)" in brief_inf
 
 
 # ── ↻ Refresh off ───────────────────────────────────────────────────────────

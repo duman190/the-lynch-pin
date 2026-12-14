@@ -561,6 +561,8 @@ company here; that belongs in 🤖. Use numbers freely, don't be vague.]
 ticker's red flags when they are listed (a possible thesis break first), with numbers.
 What keeps you up at night?
 Be specific — real risks, not generic disclaimers. Be concise but thorough.
+Only frame risks around a cycle peak or supply glut when the ticker's data explicitly flags a Cycle peak;
+for compounders and margin-inflection stocks, focus on moat, execution, margin durability, valuation, or cash-flow risks instead.
 Factor in balance sheet health: if credit rating is high (AA+/AAA), note the fortress balance sheet
 as a mitigating factor. If rating is low (BBB or below), flag debt burden as a key risk.
 Reference specific metrics like interest coverage, net debt/EBITDA, or debt service/FCF when relevant.

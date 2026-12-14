@@ -291,33 +291,54 @@ def compute_cycle_profile(facts_gaap, info, ntm_rev, ntm_margin, ticker=None):
     drop_comp = _clamp((rel_op_drop - 0.16) / 0.45, 0.0, 1.0)
     rev_comp = _clamp((neg_rev_frac - 0.12) / 0.25, 0.0, 1.0)
     loss_comp = _clamp(cycle_losses / 1.5, 0.0, 1.0)
-    cyclicality = _clamp(0.55 * drop_comp + 0.30 * rev_comp + 0.15 * loss_comp, 0.0, 1.0)
-
-    # Sustained structural margin plateau (e.g., NVDA: 3+ straight yrs at higher plateau, 0 cycle losses, <=1 rev drop)
-    sustained_shift = False
-    if len(margins) >= 6 and cycle_losses == 0 and neg_rev_n <= 1:
-        recent3, older = margins[-3:], margins[:-3]
-        if min(recent3) > float(np.median(older)) * 1.4 and (max(recent3) - min(recent3)) < 0.12:
-            sustained_shift = True
-            cyclicality = max(cyclicality, 0.50) * 0.85
 
     rev_vs_trend = ntm_rev / rev_trend_now if rev_trend_now > 0 else 1.0
     m_stretch = abs(ntm_margin - m_med) / max(0.04, 0.35 * max(0.05, abs(m_med)))
     r_stretch = abs(math.log(max(0.1, rev_vs_trend))) / 0.45
     stretch = _clamp(max(m_stretch, r_stretch), 0.0, 1.0)
 
+    # Sustained structural margin plateau (3+ straight years at a higher stable plateau, 0 cycle losses)
+    sustained_shift = False
+    if len(margins) >= 6 and cycle_losses == 0 and neg_rev_n <= 1:
+        recent3, older = margins[-3:], margins[:-3]
+        if min(recent3) > float(np.median(older)) * 1.4 and (max(recent3) - min(recent3)) < 0.12:
+            sustained_shift = True
+
+    # Demand cyclicality gate: a business with 0 revenue contractions in 10 years is a secular compounder
+    # (margin dips were voluntary capex/investment cycles like AMZN/META, M&A like AVGO/SNPS, or SaaS scaling like CRM/NOW).
+    # Exactly 1 revenue drop (often a single macro/COVID shock like DIS/SBUX/UBER) never makes a company cyclical —
+    # it can only trigger a moderate Inflection blend when paired with a severe historical op-margin bust AND a
+    # massive structural revenue/margin surge (e.g., NVDA, AMD).
+    if neg_rev_n == 0:
+        cyclicality = 0.0
+        regime = "compounder"
+    elif neg_rev_n == 1:
+        if rel_op_drop >= 0.45 and rev_vs_trend >= 1.80 and ntm_margin > m_med + 0.05:
+            cyclicality = round(min(0.50, 0.55 * drop_comp) * 0.80, 2)
+            regime = "inflection"
+        else:
+            cyclicality = 0.0
+            regime = "compounder"
+    else:
+        # 2+ distinct revenue contractions in 10 years: proven repeating demand cycle
+        cyclicality = _clamp(0.50 * drop_comp + 0.35 * rev_comp + 0.15 * loss_comp, 0.0, 1.0)
+        if sustained_shift:
+            cyclicality *= 0.80  # dampen only — never invent cyclicality
+        regime = (
+            "inflection" if (sustained_shift and cyclicality >= 0.25)
+            else "cyclical" if cyclicality >= 0.50
+            else "semi_cyclical" if cyclicality >= 0.25
+            else "compounder"
+        )
+
     w_cyc = round(_clamp(cyclicality * stretch, 0.0, 1.0), 2)
-    if w_cyc < 0.10:
+    if w_cyc < 0.10 or regime == "compounder":
         w_cyc = 0.0
 
-    regime = (
-        "inflection" if sustained_shift
-        else "cyclical" if cyclicality >= 0.55
-        else "semi_cyclical" if cyclicality >= 0.30
-        else "compounder"
-    )
     if w_cyc == 0.0:
         phase = ""
+    elif regime == "inflection":
+        phase = "elevated" if (ntm_margin > m_med + 0.03 or rev_vs_trend > 1.25) else "mid"
     else:
         phase = ("peak" if (ntm_margin > m_med + 0.03 or rev_vs_trend > 1.25)
                  else "trough" if (ntm_margin < m_med - 0.03 or rev_vs_trend < 0.85)
@@ -423,8 +444,12 @@ def _midcycle_scenarios(cycle, ntm_rev, ntm_margin, fcfm0, conv, hist_pe, market
         m_cyc_pct = m_cyc * 100.0
 
         # Endogenous FCF-funded share buyback rate (converted into explicit Share count %/yr in [-10%, +2%])
+        # Respect actual current cash burn (fcfm0 < 0) rather than fabricating buybacks from historical median FCF.
         revs_path = [ntm_rev * ((1.0 + g_rev_pct / 100.0) ** t) for t in range(YEARS)]
-        fcf_m_start = _clamp(max(fcf_start_base, m_med * conv), 0.0, ntm_margin * 0.85)
+        if fcfm0 is not None:
+            fcf_m_start = _clamp(fcfm0, -0.20, ntm_margin * 0.85)
+        else:
+            fcf_m_start = _clamp(max(fcf_start_base, m_med * conv), 0.0, ntm_margin * 0.85)
         fcf_m_exit = max(0.0, m_cyc * conv)
         cum_fcf = sum(revs_path[t] * (fcf_m_start + (fcf_m_exit - fcf_m_start) * (t / YEARS)) for t in range(YEARS))
         excess_fcf = max(0.0, cum_fcf - (market_cap or 0.0) * div_frac * YEARS)
@@ -564,17 +589,22 @@ def format_regime(cycle):
 
 
 def format_cycle_badge(cycle):
-    """Short human label like 'Cyclical · Peak' or 'Inflection · Peak', or None for compounders."""
+    """Short human label like 'Cyclical · Peak' or 'Inflection · Elevated', or None for compounders."""
     if not isinstance(cycle, dict) or (cycle.get("w_cyc") or 0) < 0.25:
         return None
+    regime = cycle.get("regime")
     reg = {"cyclical": "Cyclical", "inflection": "Inflection", "semi_cyclical": "Semi-cyclical"}.get(
-        cycle.get("regime"), "Cyclical")
-    ph = {"peak": "Peak", "trough": "Trough", "mid": "Mid-cycle"}.get(cycle.get("phase"), "")
+        regime, "Cyclical")
+    if regime == "inflection":
+        ph = {"elevated": "Elevated", "peak": "Elevated", "mid": "Mid"}.get(cycle.get("phase"), "")
+    else:
+        ph = {"peak": "Peak", "trough": "Trough", "mid": "Mid-cycle"}.get(cycle.get("phase"), "")
     return f"{reg} · {ph}" if ph else reg
 
 
 def describe_cyclical_base_math(base_roi, fwd_pe, div_yield, cycle, base_sc):
     """Plain-English Base ROI math line shared by main.py AI prompts, ui/quick.py, and ui/llm.py."""
+    regime = cycle.get("regime")
     badge = format_cycle_badge(cycle) or "Mid-cycle"
     m10 = (cycle.get("m_10y") or 0) * 100.0
     mntm = (cycle.get("m_ntm") or 0) * 100.0
@@ -584,10 +614,17 @@ def describe_cyclical_base_math(base_roi, fwd_pe, div_yield, cycle, base_sc):
     lead = (f"{base_roi:.1f}% base ROI ({div:.1f}% dividend + {base_roi - div:.1f}%/yr price)"
             if div >= 0.05 else f"{base_roi:.1f}% base ROI")
     sh = base_sc["shares"]
-    sh_txt = f"{sh:+.1f}%/yr share buybacks" if sh <= -0.5 else f"{sh:+.1f}%/yr share count"
+    sh_txt = f"FCF-funded {sh:+.1f}%/yr share buybacks" if sh <= -0.5 else f"{sh:+.1f}%/yr share count"
+    w_pct = int(round(cycle["w_cyc"] * 100))
+    if regime == "inflection":
+        # Non-cyclical framing: avoid 'cycle' / 'peak' words so downstream AI focuses on margin durability
+        head = f"Margin-inflection model (NTM margin {mntm:.0f}% vs {m10:.0f}% 10Y median{rev_note}; {w_pct}% normalization blend)"
+    elif regime == "semi_cyclical":
+        head = f"{badge} normalized model (NTM margin {mntm:.0f}% vs {m10:.0f}% 10Y median{rev_note}; {w_pct}% normalization blend)"
+    else:
+        head = f"{badge} normalized model (NTM margin {mntm:.0f}% vs {m10:.0f}% 10Y median{rev_note}; cycle weight {w_pct}%)"
     return (
-        f"{badge} normalized model (NTM margin {mntm:.0f}% vs {m10:.0f}% 10Y median{rev_note}; "
-        f"cycle weight {int(round(cycle['w_cyc'] * 100))}%): {lead} assumes revenue {base_sc['rev_growth']:+.1f}%/yr, "
-        f"net margin normalizing to {base_sc['net_margin']:.1f}%, FCF-funded {sh_txt} "
+        f"{head}: {lead} assumes revenue {base_sc['rev_growth']:+.1f}%/yr, "
+        f"net margin normalizing to {base_sc['net_margin']:.1f}%, {sh_txt} "
         f"(EPS {base_sc['eps_growth']:+.1f}%/yr), and forward PE moving from {fwd_pe:.1f}x to {base_sc['pe']:.1f}x."
     )

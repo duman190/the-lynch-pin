@@ -227,18 +227,22 @@
     return (cyc && REGIME_TITLES[cyc.regime]) || "Compounder";
   }
 
-  /** Cycle regime & phase badge beside the 5Y ROI header when cyclical normalization is active. */
+  /** Cycle regime & phase badge beside the 5Y ROI header when cyclical/inflection normalization is active. */
   function cycleBadge(cyc) {
     if (!cyc || !isNum(cyc.w_cyc) || cyc.w_cyc < 0.25) return null;
-    const regime = cyc.regime === "cyclical" ? "Cyclical" : cyc.regime === "inflection" ? "Inflection" : "Semi-cyclical";
-    const phase = cyc.phase === "peak" ? "Peak" : cyc.phase === "trough" ? "Trough" : cyc.phase === "mid" ? "Mid-cycle" : "";
+    const isInf = cyc.regime === "inflection";
+    const regime = cyc.regime === "cyclical" ? "Cyclical" : isInf ? "Inflection" : "Semi-cyclical";
+    const phase = isInf
+      ? (cyc.phase === "elevated" || cyc.phase === "peak" ? "Elevated" : "")
+      : (cyc.phase === "peak" ? "Peak" : cyc.phase === "trough" ? "Trough" : cyc.phase === "mid" ? "Mid-cycle" : "");
     const parts = [];
     if (isNum(cyc.m_10y) && isNum(cyc.m_ntm)) parts.push(`10Y median margin ${(cyc.m_10y * 100).toFixed(0)}% → NTM ${(cyc.m_ntm * 100).toFixed(0)}%`);
     if (isNum(cyc.rev_vs_trend)) parts.push(`NTM rev ${cyc.rev_vs_trend.toFixed(2)}× 10Y trend`);
-    parts.push(`cycle weight ${Math.round(cyc.w_cyc * 100)}%`);
-    const cls = cyc.phase === "peak" ? "cycle-badge cycle-peak"
-      : cyc.phase === "trough" ? "cycle-badge cycle-trough" : "cycle-badge";
-    return el("span", { class: cls, title: `Mid-cycle normalized ROI (${parts.join(" · ")})` },
+    parts.push(`${isInf ? "normalization blend" : "cycle weight"} ${Math.round(cyc.w_cyc * 100)}%`);
+    const cls = !isInf && cyc.phase === "peak" ? "cycle-badge cycle-peak"
+      : !isInf && cyc.phase === "trough" ? "cycle-badge cycle-trough" : "cycle-badge";
+    const lead = isInf ? "Margin-inflection blended ROI" : "Mid-cycle normalized ROI";
+    return el("span", { class: cls, title: `${lead} (${parts.join(" · ")})` },
       phase ? `${regime} · ${phase}` : regime);
   }
 

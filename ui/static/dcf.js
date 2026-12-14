@@ -217,9 +217,12 @@
     const cyc = D.data.cycle;
     let meta = null;
     if (cyc && isNum(cyc.w_cyc)) {
-      const reg = cyc.regime === "cyclical" ? "Cyclical" : cyc.regime === "inflection" ? "Inflection" : "Semi-cyclical";
-      const ph = cyc.phase === "peak" ? "Peak" : cyc.phase === "trough" ? "Trough" : "Mid-cycle";
-      const bits = [`${reg} · ${ph}`, `${Math.round(cyc.w_cyc * 100)}% cycle weight`];
+      const isInf = cyc.regime === "inflection";
+      const reg = cyc.regime === "cyclical" ? "Cyclical" : isInf ? "Inflection" : "Semi-cyclical";
+      const ph = isInf
+        ? (cyc.phase === "elevated" || cyc.phase === "peak" ? "Elevated" : "Mid")
+        : (cyc.phase === "peak" ? "Peak" : cyc.phase === "trough" ? "Trough" : "Mid-cycle");
+      const bits = [`${reg} · ${ph}`, `${Math.round(cyc.w_cyc * 100)}% ${isInf ? "normalization blend" : "cycle weight"}`];
       if (isNum(cyc.m_10y) && isNum(cyc.m_ntm)) bits.push(`10Y margin ${(cyc.m_10y * 100).toFixed(0)}% → NTM ${(cyc.m_ntm * 100).toFixed(0)}%`);
       if (isNum(cyc.rev_vs_trend) && Math.abs(cyc.rev_vs_trend - 1) >= 0.2) bits.push(`rev ${cyc.rev_vs_trend.toFixed(1)}× trend`);
       meta = el("span", { class: "dcf-cycle-meta" }, bits.join(" · "));
@@ -652,11 +655,15 @@
     const exit = d.labels[d.labels.length - 1], first = d.labels[0];
     const rev = a.rev_source === "consensus" ? "the NTM consensus revenue" : "the trailing revenue (no consensus revenue)";
     if (c && isNum(c.w_cyc) && c.w_cyc >= 0.25) {
-      const reg = c.regime === "cyclical" ? "cyclical" : c.regime === "inflection" ? "margin-inflection" : "semi-cyclical";
+      const isInf = c.regime === "inflection";
+      const reg = c.regime === "cyclical" ? "cyclical" : isInf ? "margin-inflection" : "semi-cyclical";
       const wPct = Math.round(c.w_cyc * 100);
       const revNote = isNum(c.rev_vs_trend) ? ` and NTM revenue is ${c.rev_vs_trend.toFixed(2)}× its 10Y trend` : "";
+      const lead = isInf
+        ? `Prefilled with a margin-inflection blend (${wPct}% normalized / ${100 - wPct}% PEG): ${reg} (${c.phase || "elevated"}), `
+        : `Prefilled with the engine's cycle-adjusted blend (${wPct}% mid-cycle / ${100 - wPct}% PEG): ${reg} (${c.phase || "mid-cycle"}), `;
       return el("p", { class: "dcf-note" },
-        `Prefilled with the engine's cycle-adjusted blend (${wPct}% mid-cycle / ${100 - wPct}% PEG): ${reg} (${c.phase || "mid-cycle"}), `
+        lead
         + `10Y median net margin ${pct(c.m_10y * 100, 0)} vs NTM ${pct(c.m_ntm * 100, 0)}${revNote}. Bear reverts toward the 10Y trend and median margin, `
         + `Base normalizes partway with FCF-funded buybacks, and Bull holds elevated margins at a compressed exit P/E. Switch presets above to compare `
         + `Mid-Cycle vs pure PEG, or edit any cell. Exit is year 5 (${exit}), from ${rev} (${first}); returns include the ${pct(a.div)} dividend yield. `

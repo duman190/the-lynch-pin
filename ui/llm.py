@@ -602,7 +602,8 @@ with the verdict on those assumptions and its reason, both exactly as given (nev
 and never as a label like "Assumptions: achievable". A forecast below the EPS trend is backed by history (a bigger \
 base grows slower); one well above it needs a re-acceleration.
 🧪 Stomach Test: The specific bear case: why it could lag the market for 5 years, built on the red flags (a thesis \
-break first), with numbers.
+break first), with numbers. Only cite cycle-peak or supply-glut risks when the red flags explicitly say Cycle peak; \
+otherwise focus on moat, margin durability, execution, valuation, or cash-flow risks.
 Quote numbers exactly as given, never add or combine them, and never mention "the data" or these instructions."""
 
 _INCOME_KEEP = ("Revenue", "OpIncome", "EPS")  # plus any RED line
