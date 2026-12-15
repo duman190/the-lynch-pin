@@ -37,10 +37,10 @@ def local_env(name, files=None):
 
 def switchboard():
     """The Mac mini M6's inference switchboard (github.com/duman190/inference-switchboard), e.g. ``http://<its Tailscale
-    IP>``: one model in memory at a time, picked by port. 8001: Qwen4-35B-A3B on Splash (4 streams), the online model
-    (reasoning low, 12/min) and nightly pre-cache model (reasoning xhigh, 4 at a time, zero model swaps). Set
-    ``LYNCH_SWITCHBOARD`` in the environment or a git-ignored activate script, never in the repo. Unset: LM Studio on
-    this machine, as before."""
+    IP>``: one model in memory at a time, picked by port. 8001: Looped Qwen4-35B-A3B (default_t3) on Splash (4 streams),
+    the online model (reasoning low, 6/min) and nightly pre-cache model (reasoning xhigh, 4 at a time, zero model
+    swaps). Set ``LYNCH_SWITCHBOARD`` in the environment or a git-ignored activate script, never in the repo. Unset:
+    LM Studio on this machine, as before."""
     return local_env("LYNCH_SWITCHBOARD").rstrip("/")
 
 
@@ -145,7 +145,7 @@ class Settings:
     llm_timeout: int = field(default_factory=lambda: _env_int("LYNCH_LLM_TIMEOUT", 600))
     # Thinking models: "off"/"none" sends reasoning_effort="none", "low".."xhigh" sends that effort level
     # (retried without it if the server rejects the field), "on" leaves the server default. Default "low":
-    # Qwen4-35B-A3B thinks for ~3-10 s solo (~525 tokens) for sharper Lynch prose and zero formatting slips.
+    # Looped Qwen4-35B-A3B (default_t3) with low reasoning delivers the sharpest Lynch prose and zero contradictions.
     llm_reasoning: str = field(default_factory=lambda: os.environ.get("LYNCH_LLM_REASONING", "low").strip().lower())
     # AI overviews streamed at once (one AI worker each). Splash and LM Studio batch parallel requests: more streams
     # raise total tokens/s but slow each stream down (see "Local AI tuning" in ui/README.md). 4: the switchboard
@@ -153,12 +153,12 @@ class Settings:
     llm_parallel: int = field(default_factory=lambda: _env_int("LYNCH_LLM_PARALLEL", 4))
     # Ask LM Studio to (JIT-)load the model with llm_ctx context before the first request.
     llm_autoload: bool = field(default_factory=lambda: _env_bool("LYNCH_LLM_AUTOLOAD"))
-    # Inference queue (ui/inference_queue.py). Low watermark: AI overviews per minute the local model is given. 12 is
-    # Qwen4-35B-A3B on the M6's Splash with --llm-reasoning low and --llm-parallel 4: a 1-minute burst of 12 all
-    # finished within 54 s (ui/README.md, "Benchmark: the M6 Mac mini"); 40 for Qwen4-35B-A3B with reasoning off, 20
-    # for Qwen3.8-27B / Inkling-2-Mini. Above it, overviews go to Gemini up to gemini_rpm (high watermark = llm_rpm +
+    # Inference queue (ui/inference_queue.py). Low watermark: AI overviews per minute the local model is given. 6 is
+    # Looped Qwen4-35B-A3B (default_t3) on the M6's Splash 1.8.1 with --llm-reasoning low and --llm-parallel 4: a
+    # 1-minute burst of 6 all finished within 49 s (8/min crossed at 75.2 s; 18/min with reasoning=off; ui/README.md,
+    # "Benchmark: the M6 Mac mini"). Above it, overviews go to Gemini up to gemini_rpm (high watermark = llm_rpm +
     # gemini_rpm); above that, the Quick overview.
-    llm_rpm: int = field(default_factory=lambda: _env_int("LYNCH_LLM_RPM", 12))
+    llm_rpm: int = field(default_factory=lambda: _env_int("LYNCH_LLM_RPM", 6))
     # Gemini offload (ui/gemini.py): on when GEMINI_API_KEY is set. Free tier: 15 requests a minute per model
     # (Google's 429 names the quota); 975 a day leaves room for the daily scans' backup tier.
     gemini: bool = field(default_factory=lambda: _env_bool("LYNCH_GEMINI", True))

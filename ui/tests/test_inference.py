@@ -222,7 +222,7 @@ def test_gemini_config_keys_and_cli(settings, monkeypatch, capsys):
     s, _ = parse_args(["--llm-rpm", "12", "--gemini-rpm", "10", "--gemini-rpd", "500", "--gemini-model", "m"])
     assert (s.llm_rpm, s.gemini_rpm, s.gemini_rpd, s.gemini_model, s.gemini) == (12, 10, 500, "m", True)
     assert parse_args(["--no-gemini"])[0].gemini is False
-    assert Settings().llm_rpm == 12 and Settings().gemini_model == "gemini-flash-lite-latest"  # Qwen4-35B-A3B (low)
+    assert Settings().llm_rpm == 6 and Settings().gemini_model == "gemini-flash-lite-latest"  # Looped Qwen4-35B-A3B (low)
 
 
 # ── the job manager ──────────────────────────────────────────────────────────

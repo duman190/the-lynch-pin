@@ -39,9 +39,9 @@ def settings(tmp_path, lm):
 
 
 def test_switchboard_defaults(monkeypatch, tmp_path):
-    """With LYNCH_SWITCHBOARD (the Mac mini's address, kept out of the repo) both online (reasoning low, 12/min) and
-    nightly pre-cache (reasoning xhigh, 4 at a time) use Qwen4-35B-A3B on port 8001 (zero model swaps); outside the
-    environment it is read from a git-ignored activate script. conftest sets it empty: LM Studio's defaults, no
+    """With LYNCH_SWITCHBOARD (the Mac mini's address, kept out of the repo) both online (reasoning low, 6/min) and
+    nightly pre-cache (reasoning xhigh, 4 at a time) use Looped Qwen4-35B-A3B on port 8001 (zero model swaps); outside
+    the environment it is read from a git-ignored activate script. conftest sets it empty: LM Studio's defaults, no
     pre-cache model."""
     from ui import config
     assert (Settings().llm_base_url, Settings().cache_llm_base_url) == ("http://127.0.0.1:1234", "")
@@ -50,7 +50,7 @@ def test_switchboard_defaults(monkeypatch, tmp_path):
     assert (s.llm_base_url, s.llm_model) == ("http://100.64.0.1:8001", "mlx-community/Qwen4-35B-A3B-4bit")
     assert (s.cache_llm_base_url, s.cache_llm_model, s.cache_llm_reasoning, s.precache_parallel) == (
         "http://100.64.0.1:8001", "mlx-community/Qwen4-35B-A3B-4bit", "xhigh", 4)
-    assert (s.llm_rpm, s.llm_parallel, s.llm_reasoning) == (12, 4, "low")  # Qwen4-35B-A3B (low) 1-minute point
+    assert (s.llm_rpm, s.llm_parallel, s.llm_reasoning) == (6, 4, "low")  # Looped Qwen4-35B-A3B (low) 1-minute point
     monkeypatch.setenv("LYNCH_LLM_BASE_URL", "http://10.0.0.5:1234")  # an explicit setting wins
     monkeypatch.setenv("LYNCH_CACHE_LLM_URL", "")                     # "" = the online model pre-caches
     s = Settings()
