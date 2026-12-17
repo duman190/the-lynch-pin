@@ -340,7 +340,7 @@ Every new AI overview request (a ticker without one today) is admitted by `ui/in
 
 ### Benchmark: the M6 Mac mini (2026-12-16)
 
-Port 8001 runs **Looped `Qwen4-35B-A3B-4bit`** (`default_t3` 3-pass loop adapter + `nvfp4` KV on Splash 1.8.1, 256K ctx, 91% experts in RAM; `352` cached system-prompt tokens), re-measured on **2026-12-16** co-located directly on the M6 Mac mini over loopback (`http://127.0.0.1:8001`, alongside the 2-worker portal and 6 other local services), shown alongside the 2026-12-14 Tailscale runs, the 2026-12-06 Splash 1.7.7 runs for stock `Qwen4-35B-A3B` and `Qwen3.8-Flash-Next`, and the 2026-12-01 Splash 1.7.4 runs for `Qwen3.8-27B` and `Inkling-2-Mini`.
+Port 8001 runs **Looped `Qwen4-35B-A3B-4bit`** (`default_t3` 3-pass loop adapter + `nvfp4` KV on Splash 1.8.1, 400K ctx / 262K RAM-resident KV and 100% routed experts in RAM with `iogpu.wired_limit_mb=27648`; `352` cached system-prompt tokens), re-measured on **2026-12-16** co-located directly on the M6 Mac mini over loopback (`http://127.0.0.1:8001`, alongside the 2-worker portal and 6 other local services), shown alongside the 2026-12-14 Tailscale runs, the 2026-12-06 Splash 1.7.7 runs for stock `Qwen4-35B-A3B` and `Qwen3.8-Flash-Next`, and the 2026-12-01 Splash 1.7.4 runs for `Qwen3.8-27B` and `Inkling-2-Mini`.
 
 `ui/tests/inference_bench.py` sends AI overview requests at a fixed rate through the portal's real `JobManager`:
 - **Prompts.** Every request is a different ticker, and no ticker seen by a model is reused on that model the same day (`cached_tokens` verified equal to the system prompt on every request: 288 on the Qwens, 320 on Inkling-2-Mini).
@@ -351,7 +351,7 @@ Port 8001 runs **Looped `Qwen4-35B-A3B-4bit`** (`default_t3` 3-pass loop adapter
 - **Output.** The results are written to `tmp/`, with CDF charts. `--compare` draws several runs (up to three models) on one chart, and `--gemini-from` takes Gemini's line from earlier runs instead of spending Gemini requests.
 
 Setup: a Mac mini M6 (32 GB, macOS 27.2), serving both the portal (`--workers 2`, ~396 MB footprint, ~182 cold tickers/min; all 7 co-located services combined ~643 MB) and [inference-switchboard](https://github.com/duman190/inference-switchboard) on loopback (`127.0.0.1`): one model in memory at a time, picked by port.
-- **Engines.** All four models run on Splash (DFlash2 speculative decoding): Looped `Qwen4-35B-A3B-4bit` `default_t3` (port 8001, Splash 1.8.1, `nvfp4` KV, 256K ctx, `maximum_batch_width = 4`, 91% experts in RAM, PLE table streamed from SSD), `Qwen3.8-27B-4bit` (port 8000, Splash 1.7.4, `int8` KV, 128K ctx, `maximum_batch_width = 4`), `Inkling-2-Mini-GGUF:UD-Q4_K_M` (port 8003, Splash 1.7.4, `int8` KV, 256K ctx, `templates/inkling2-no-think.jinja`, `maximum_batch_width = 4`), and `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:Q2_0` (port 8002, Splash 1.7.7/1.8.1, `int8` KV, 139K RAM-resident ctx, `maximum_batch_width = 1`, vision enabled, 44% experts in RAM + SSD streaming).
+- **Engines.** All four models run on Splash (DFlash2 speculative decoding): Looped `Qwen4-35B-A3B-4bit` `default_t3` (port 8001, Splash 1.8.1, `nvfp4` KV, 400K ctx / 262K RAM KV, `maximum_batch_width = 4`, 100% experts in RAM with `iogpu.wired_limit_mb=27648` vs 91% at the default 25 GiB limit), `Qwen3.8-27B-4bit` (port 8000, Splash 1.7.4, `int8` KV, 128K ctx, `maximum_batch_width = 4`), `Inkling-2-Mini-GGUF:UD-Q4_K_M` (port 8003, Splash 1.7.4, `int8` KV, 256K ctx, `templates/inkling2-no-think.jinja`, `maximum_batch_width = 4`), and `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:Q2_0` (port 8002, Splash 1.7.7/1.8.1, `int8` KV, 139K RAM-resident ctx, `maximum_batch_width = 1`, vision enabled, 51% experts in RAM at 27 GiB vs 44% at default + SSD streaming).
 - **Client.** Co-located on the M6 mini over loopback (`http://127.0.0.1:8001`) for the 2026-12-16 Looped Qwen4 runs (earlier runs from the laptop over Tailscale), with `--llm-parallel 4` (1 for Flash-Next) and 64K client context.
 - **Load.** Each run sent 50 requests in 1 minute, with Gemini off.
 - **Switching.** One switch per model, 11–20 s, then the warm-up.
@@ -363,9 +363,11 @@ Gemini's line is from the four 2026-10-07 runs (Flash-Lite at 15 a minute, n=60)
 | Model | Low watermark | Local overviews | Started / done by 1:00 | TTFT p50 / p90 / max | Total p50 / p90 / max | Tok/s per stream |
 |---|---|---|---|---|---|---|
 | Looped Qwen4-35B-A3B `default_t3` `low` *(2026-12-16, M6 loopback, Splash 1.8.1, default)* | **6/min** | 6/6 | 6 / 6 | 13.6 / 44.6 / 44.6 s | 31.5 / 51.3 / **51.3 s** | 39 |
-| | 8/min | 8/8 | 7 / 4 | 38.6 / 57.4 / 57.4 s | 49.6 / 69.2 / 69.2 s | 36 |
+| | 8/min *(100% experts, `iogpu=27648`)* | 8/8 | 7 / 5 | 24.7 / 56.9 / 56.9 s | 42.4 / 64.8 / 64.8 s | 37 |
+| | 10/min *(100% experts, `iogpu=27648`)* | 10/10 | 6 / 4 | 40.9 / 73.0 / 81.5 s | 55.3 / 85.2 / 86.8 s | 37 |
 | Looped Qwen4-35B-A3B `default_t3` `off` *(2026-12-16, M6 loopback, Splash 1.8.1)* | **18/min** | 18/18 | 16 / 12 | 21.3 / 42.0 / 42.2 s | 34.3 / 53.7 / **54.0 s** | 32 |
 | | 20/min | 20/20 | 15 / 11 | 22.1 / 46.1 / 54.9 s | 36.5 / 59.5 / 62.6 s | 32 |
+| | 24/min *(100% experts, `iogpu=27648`)* | 24/24 | 16 / 13 | 28.5 / 57.4 / 65.4 s | 44.0 / 68.7 / 74.8 s | 33 |
 | Stock Qwen4-35B-A3B `low` *(2026-12-06, Splash 1.7.7)* | **12/min** | 12/12 | 11 / 9 | 21.2 / 44.3 / 46.9 s | 32.7 / 52.7 / **53.4 s** | 58 |
 | | 14/min | 14/14 | 10 / 9 | 35.7 / 54.0 / 58.7 s | 45.0 / 61.8 / 63.5 s | 57 |
 | Stock Qwen4-35B-A3B `off` *(2026-12-06, Splash 1.7.7)* | 24/min | 24/24 | 24 / 21 | 10.1 / 24.9 / 29.9 s | 22.0 / 35.3 / 36.9 s | 51 |
@@ -389,7 +391,7 @@ Gemini's line is from the four 2026-10-07 runs (Flash-Lite at 15 a minute, n=60)
 No local request failed or returned a partial reply in any 2026-12-06 run (189/189 complete across Qwen4-35B-A3B `low`/`off` and Flash-Next). Median replies were 1,035–1,159 total tokens (526–652 reasoning) on Qwen4-35B-A3B `low`, 458–482 on Qwen4-35B-A3B `off`, 270–295 on Qwen3.8-27B, 343–372 on Inkling-2-Mini, and 260–288 on Flash-Next.
 
 **Reading the table:**
-- **Looped Qwen4-35B-A3B `default_t3` `reasoning=low` (port 8001, Splash 1.8.1, online default): 6/min** (2026-12-16 M6 loopback: slowest **51.3 s**, all 6 done by 1:00; 8/min crossed the minute at 69.2 s max, p50 49.6 s; matches the 2026-12-14 Tailscale run of 48.6 s / 75.2 s).
+- **Looped Qwen4-35B-A3B `default_t3` `reasoning=low` (port 8001, Splash 1.8.1, online default): 6/min** (2026-12-16 M6 loopback: slowest **51.3 s**, all 6 done by 1:00; with `iogpu.wired_limit_mb=27648` keeping 100% of routed experts in RAM, `8/min` dropped from 69.2 s → **64.8 s** max and 49.6 s → **42.4 s** p50, and solo jumped to **75.6–81.6 tok/s**, while 4-stream decode remains GPU compute-bound at ~37 tok/s × 4 so **6/min** stays the cleanest sub-60s watermark).
   - Sustains **~6 overviews a minute** (~36–39 tok/s per stream across 4 streams, `cached_tokens: 352` on every request, 1,064–1,190 median total tokens with 500–604 reasoning tokens; 0 swap growth across all co-located services). Solo overviews run **13.0–17.5 s** (75–79 tok/s, ~0.58 s thinking TTFT) with the sharpest Lynch prose and zero contradictions. With Gemini's 15/min offload, the high watermark is **21/min**.
 - **Looped Qwen4-35B-A3B `default_t3` `reasoning=off` (port 8001, Splash 1.8.1): 18/min** (2026-12-16 M6 loopback: slowest **54.0 s**, p50 34.3 s; 20/min crossed slightly at 62.6 s max / 59.5 s p90; 2026-12-14 Tailscale run: 45.8 s / 61.2 s).
   - Sustains **~14–16 overviews a minute** (~32 tok/s per stream across 4 streams, ~125 tok/s aggregate, 441–458 median tokens, 8.5–8.7 s solo at 0.61–0.66 s TTFT). Because `default_t3` runs 3 latent passes per token, `off` is cleaner than stock Qwen4 `off` (`24/24` complete, `0/24` verdict labels/markdown/leaks) and gives **3× the RPM** of `low` (`33/min` with Gemini) if you want higher throughput.
