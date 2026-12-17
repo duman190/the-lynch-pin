@@ -65,10 +65,10 @@ def _env_bool(name, default=False):
     return v.strip().lower() in ("1", "true", "yes", "on")
 
 
-# Analysis workers when the AI overview is off: each one is a process analysing one ticker at a time.
-# A cold lookup is about half CPU, half waiting on Yahoo / SEC, so 2 workers per core keep the cores
-# busy (M1, 8 cores, native chart: 16 workers ≈ 140 cold tickers/min, 12 ≈ 131; each lookup takes ~1 s
-# longer at full load, as the edge backtests share the cores)...
+# Analysis workers when the AI overview is off (or set explicitly via --workers): each one is a process
+# analysing one ticker at a time. A cold lookup is mostly waiting on Yahoo / SEC, so multiple workers keep
+# throughput high (M1 8-core: 10–12 workers ≈ 201–209 cold tickers/min; M6 Mac mini co-located with Splash
+# 1.8.1: 4 workers ≈ 374 cold tickers/min plain / 327 with --home, 2 workers ≈ 182/min)...
 CPU_WORKERS = min(16, max(2, (os.cpu_count() or 4) * 2))
 # ...as long as they fit in RAM: a worker is ~155 MB idle, ~200 MB mid-analysis. Once they swap, every
 # stage slows down several times (a model loaded in LM Studio can hold most of an 8 GB Mac).
@@ -155,9 +155,9 @@ class Settings:
     llm_autoload: bool = field(default_factory=lambda: _env_bool("LYNCH_LLM_AUTOLOAD"))
     # Inference queue (ui/inference_queue.py). Low watermark: AI overviews per minute the local model is given. 6 is
     # Looped Qwen4-35B-A3B (default_t3) on the M6's Splash 1.8.1 with --llm-reasoning low and --llm-parallel 4: a
-    # 1-minute burst of 6 all finished within 49 s (8/min crossed at 75.2 s; 18/min with reasoning=off; ui/README.md,
-    # "Benchmark: the M6 Mac mini"). Above it, overviews go to Gemini up to gemini_rpm (high watermark = llm_rpm +
-    # gemini_rpm); above that, the Quick overview.
+    # 1-minute burst of 6 all finished within 51.3 s co-located on loopback (48.6 s over Tailscale; 8/min crossed at
+    # 69.2–75.2 s; 18/min with reasoning=off at 54.0 s max; ui/README.md, "Benchmark: the M6 Mac mini"). Above it,
+    # overviews go to Gemini up to gemini_rpm (high watermark = llm_rpm + gemini_rpm); above that, the Quick overview.
     llm_rpm: int = field(default_factory=lambda: _env_int("LYNCH_LLM_RPM", 6))
     # Gemini offload (ui/gemini.py): on when GEMINI_API_KEY is set. Free tier: 15 requests a minute per model
     # (Google's 429 names the quota); 975 a day leaves room for the daily scans' backup tier.
