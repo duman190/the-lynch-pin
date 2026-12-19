@@ -411,10 +411,11 @@
               .then((m) => m && m.open(r.key, label)).catch(() => {});
           } },
           "5Y backtest") : null),
-      el("section", { class: "widget pf-card", "aria-labelledby": "pf-pos-title" },
-        el("h3", { class: "sub-h", id: "pf-pos-title" }, "Positions"),
-        positionsTable(r.positions || [])),
-      r.ai ? el("section", { class: "widget pf-card pf-ai", id: "pf-ai", "aria-labelledby": "pf-ai-title" }) : null);
+      el("div", { class: "pf-col" },  // the verdict under the positions: both beside the taller metrics card
+        el("section", { class: "widget pf-card", "aria-labelledby": "pf-pos-title" },
+          el("h3", { class: "sub-h", id: "pf-pos-title" }, "Positions"),
+          positionsTable(r.positions || [])),
+        r.ai ? el("section", { class: "widget pf-card pf-ai", id: "pf-ai", "aria-labelledby": "pf-ai-title" }) : null));
     $("#pf-result").replaceChildren(card,
       el("p", { class: "muted small pf-note" }, "Weights = market value share. PE ratios are harmonic weighted means; growth, PEG and ROI are weighted averages. Quant scans, not financial advice."));
     if (r.chart) new Image().src = r.chart.preview;  // cached by the time View chart is clicked

@@ -83,12 +83,15 @@
         stepper(stages),
         el("p", { class: "status-line", id: "status-line", role: "status", "aria-live": "polite" }, "Queued…")),
       el("div", { class: "result-grid", id: "result-grid" },
-        el("div", { class: "panel card card-valuation", id: "card-valuation" }, placeholder("Valuation")),
-        el("div", { class: "panel card card-ai", id: "card-ai", hidden: !ai }, placeholder("AI overview")),
-        el("div", { class: "panel card card-ai card-quick", id: "card-quick", hidden: ai }, placeholder("⚡ Quick overview")),
-        el("div", { class: "panel card card-income", id: "card-income" }, placeholder("Income statement")),
-        el("div", { class: "panel card card-credit", id: "card-credit" }, placeholder("Balance sheet")),
-        el("div", { class: "panel card card-tech", id: "card-tech" }, placeholder(edgeOn() ? "Technicals · 6M edge" : "Technicals"))));
+        // laptop: two columns that each fill up on their own, so a short card leaves no gap under it (app.css .result-col)
+        el("div", { class: "result-col" },
+          el("div", { class: "panel card card-valuation", id: "card-valuation" }, placeholder("Valuation")),
+          el("div", { class: "panel card card-income", id: "card-income" }, placeholder("Income statement")),
+          el("div", { class: "panel card card-credit", id: "card-credit" }, placeholder("Balance sheet"))),
+        el("div", { class: "result-col" },
+          el("div", { class: "panel card card-ai", id: "card-ai", hidden: !ai }, placeholder("AI overview")),
+          el("div", { class: "panel card card-ai card-quick", id: "card-quick", hidden: ai }, placeholder("⚡ Quick overview")),
+          el("div", { class: "panel card card-tech", id: "card-tech" }, placeholder(edgeOn() ? "Technicals · 6M edge" : "Technicals")))));
     res.hidden = false;
     res.setAttribute("aria-busy", "true");
   }
@@ -409,12 +412,15 @@
       rows.push(["Now", px(lv.price)]);
       sup.forEach((x, i) => rows.push([`S${i + 1}`, lvl(x), "green"]));
       if (!sup.length) rows.push(["S", el("span", { class: "muted", text: "none nearby" })]);
-      if (isNum(lv.poc)) rows.push(["POC (3M)", px(lv.poc)]);
+      const ranges = [];  // with the indicators, not among the levels
+      if (isNum(lv.poc)) ranges.push(["POC (3M)", px(lv.poc)]);
       const m = lv.ranges && lv.ranges["1m"];
-      if (m) rows.push(["1M range ±1σ", `${px(m["1sigma_lower"])}–${px(m["1sigma_upper"])}`]);
-      rows.push(["52W range", `${px(lv.low_52w)}–${px(lv.high_52w)}`]);
+      if (m) ranges.push(["1M range ±1σ", `${px(m["1sigma_lower"])}–${px(m["1sigma_upper"])}`]);
+      ranges.push(["52W range", `${px(lv.low_52w)}–${px(lv.high_52w)}`]);
       parts.push(el("h3", { class: "sub-h", title: "Support / resistance from clustered pivots (6M), volume point of control (3M), expected range from realised volatility. % = chance of touching the level within a month." }, "Price levels · P(touch) 1M"),
         statTable(rows));
+      const [head, tv, stats, ...levels] = parts;  // laptop: the indicators beside the price levels
+      parts.splice(0, parts.length, head, tv, el("div", { class: "tech-cols" }, el("div", {}, stats, statTable(ranges)), el("div", {}, levels)));
     }
     if (d.edge_disabled || (!edgeOn() && !e)) { put(card, ...parts); return; }  // backtest off (server without --edge)
     parts.push(el("h3", { class: "sub-h", text: `6M directional edge vs ${d.benchmark || "SPY"}` }));

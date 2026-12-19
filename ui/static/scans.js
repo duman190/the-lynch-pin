@@ -55,6 +55,12 @@
   }
 
   /* ── home: widget carousel ──────────────────────────────────────────────── */
+  /** The head post's AI take alone: the title already says which scan it is, and the chart shows the ranking. */
+  function brief(text) {
+    const m = /^🤖:[ \t]*(.+)$/m.exec(text);
+    return m ? `🤖 ${m[1]}` : text;
+  }
+
   function card(scan, i) {
     const rel = relDay(scan.date);
     const alt = `${scan.title} scan chart`;
@@ -72,7 +78,7 @@
           el("span", { class: "sc-num" }, String(localDate(scan.date).getDate())),
           el("span", { class: "sc-mon" }, fmt(scan.date, { month: "short" })),
           rel ? el("span", { class: `sc-rel${rel === "Today" ? " today" : ""}` }, rel) : null)),
-      el("p", { class: "sc-text" }, scan.text),
+      el("p", { class: "sc-text" }, brief(scan.text)),
       scan.image ? el("img", { class: "sc-img", src: scan.image.src, alt, loading: i < S.list.length - 2 ? "lazy" : "eager",
         width: 1100, height: 642, decoding: "async" }) : null,
       el("div", { class: "sc-foot" },
@@ -254,6 +260,6 @@
       window.addEventListener("resize", () => { if (S.active >= 0) scrollToCard(S.active, false); });
       fromURL();
     },
-    _test: { richText, relDay },
+    _test: { richText, relDay, brief },
   };
 })();

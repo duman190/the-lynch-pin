@@ -179,6 +179,7 @@ body:not([data-view="ticker"]) #deepdive,
 body:not([data-view="portfolio"]) #portfolio-page,
 body:not([data-view="portfolio"]) #pf-deepdive,
 body:not([data-view="scan"]) #thread,
+body:not([data-view="home"]) #search-hint,  /* what a lookup gives: said once, on the home page */
 body[data-view="scan"] #search-section,
 body[data-view="scan"] .about { display: none !important; }
 .home-btn {
@@ -284,11 +285,11 @@ body:not(.verbose) .aim dd { overflow: hidden; text-overflow: ellipsis; }
 .pf-progress li.done { border-color: rgba(46,204,113,.5); }
 .pf-progress li.running { border-color: var(--sky); }
 .pf-psym { font: 800 .85rem var(--mono); color: var(--sky); }
-.pf-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.pf-grid { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 14px; align-items: start; }
+.pf-col { display: grid; gap: 14px; min-width: 0; }
 .pf-card { padding: 16px 18px; min-width: 0; display: grid; gap: 12px; align-content: start; }
 .pf-card .sub-h { margin: 0; }
 .pf-card .mono-table dt { white-space: nowrap; }
-.pf-ai { grid-column: 1 / -1; }
 .pf-card .peg-hero { grid-template-columns: auto minmax(170px, 1fr); }
 .pf-card .peg-sub { margin-top: 2px; }
 .mini-donut { width: 100%; height: auto; max-height: 150px; overflow: visible; }
@@ -312,7 +313,6 @@ body:not(.verbose) .aim dd { overflow: hidden; text-overflow: ellipsis; }
 .pf-verdict { font-size: 1.08rem; color: var(--white); margin: 0; }
 .pf-note { margin: 0; }
 @media (max-width: 700px) {
-  .pf-grid { grid-template-columns: minmax(0, 1fr); }
   .pf-mode button { padding: 8px 12px; }
   .pf-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto 32px; gap: 8px; padding-left: 14px; }
   .pf-row .search-icon { display: none; }
@@ -430,7 +430,8 @@ body:not(.verbose) .aim dd { overflow: hidden; text-overflow: ellipsis; }
   margin: 0; white-space: pre-line; color: var(--text); font-size: .9rem; line-height: 1.45;
   display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 6; line-clamp: 6; overflow: hidden;
 }
-.sc-img { width: 100%; border-radius: 14px; border: 1px solid rgba(255,255,255,.06); background: #121212; align-self: end; }
+/* one shape for every chart: the portfolio's taller donut stretched all the cards and left a gap under their text */
+.sc-img { width: 100%; aspect-ratio: 1100 / 642; object-fit: contain; border-radius: 14px; border: 1px solid rgba(255,255,255,.06); background: #121212; align-self: end; }
 .sc-foot { display: flex; justify-content: space-between; align-items: center; gap: 10px; font: 700 .78rem/1.2 var(--mono); }
 .sc-tickers { color: var(--sky); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sc-open { flex: none; color: var(--muted); }
@@ -523,6 +524,7 @@ a.x-tag:hover { text-decoration: underline; }
 .result { display: grid; gap: 16px; }
 .result-head { display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap; position: relative;
   border-color: rgba(93,156,236,.35); box-shadow: 0 0 40px rgba(93,156,236,.10), 0 10px 40px rgba(0,0,0,.35); }
+@media (min-width: 701px) { .result-head { flex-wrap: nowrap; } .rh-side { flex: none; } }  /* the price stays on the right */
 .rh-ticker { font: 900 2.4rem/1 var(--mono); color: var(--white); letter-spacing: .02em; }
 .rh-name { margin-top: 6px; }
 .rh-side { display: grid; justify-items: end; gap: 8px; }
@@ -559,12 +561,13 @@ a.x-tag:hover { text-decoration: underline; }
 @keyframes pulse { 50% { opacity: .35; } }
 .status-line { margin: 0; color: var(--muted); font: .9rem var(--mono); }
 
-.result-grid { display: grid; grid-template-columns: repeat(12, 1fr); gap: 16px; }
+.result-grid { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 16px; align-items: start; }
+.result-col { display: grid; gap: 16px; min-width: 0; }  /* left: valuation, income, credit; right: AI, technicals */
 .card { margin: 0; min-width: 0; }
 .card h2 { margin-bottom: 12px; }
-.card-valuation { grid-column: span 5; }
-.card-ai { grid-column: span 7; }  /* laptop: beside Valuation, which no longer shares its row with the chart */
-.card-income, .card-credit, .card-tech { grid-column: span 4; }
+.tech-cols { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 32px; }
+.tech-cols .sub-h { margin-top: 2px; }
+.tech-cols .mono-table + .mono-table { margin-top: 4px; }
 .card-title-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 12px; }
 .card-title-row h2 { margin: 0; }
 .grade { font: 900 1.3rem/1 var(--mono); color: var(--white); padding: 6px 10px; border-radius: 8px; background: #121212; border: 1px solid var(--border); }
@@ -583,7 +586,12 @@ a.x-tag:hover { text-decoration: underline; }
 .bell-axis { stroke: var(--border); stroke-width: 1.5; }
 .bell-marker { stroke: var(--red); stroke-width: 2; stroke-dasharray: 5 4; }
 .bell-dot { fill: var(--red); stroke: var(--white); stroke-width: 2; }
-.bell-lab { fill: var(--muted); font: 10px var(--mono); }
+.bell-lab { fill: var(--muted); font: 13px var(--mono); }
+@media (max-width: 560px) {  /* phone: the curve under the PEG number at full width; beside it, its labels were unreadable */
+  .card-valuation .peg-hero { grid-template-columns: minmax(0, 1fr); }
+  .card-valuation .bell { max-height: none; }
+  .card-valuation .bell-lab { font-size: 11px; }
+}
 
 .mono-table { display: grid; grid-template-columns: 1fr auto; gap: 4px 16px; margin: 0; font: 700 .95rem/1.5 var(--mono); }
 .mono-table dt { color: var(--muted); }
@@ -893,6 +901,12 @@ dialog.dcf-dialog .lightbox-close { position: static; float: none; margin: 0; fl
 .dcf-note { margin: 0; color: var(--dim); font-size: .78rem; line-height: 1.55; }
 .dcf-narrow { display: none; }
 @media (max-width: 560px) {
+  /* the dialog's head in rows: title and ×, the line of help, Paste JSON and Reset (side by side they squeezed the text) */
+  .dcf-dialog .track-head { flex-wrap: wrap; align-items: center; gap: 8px; }
+  .dcf-dialog .track-head > div:first-child, .dcf-dialog .dcf-head-btns { display: contents; }
+  .dcf-dialog #dcf-title { flex: 1 1 calc(100% - 60px); margin: 0; }
+  .dcf-dialog #dcf-sub { order: 2; flex-basis: 100%; }
+  .dcf-dialog .dcf-reset { order: 3; }
   .dcf-wide { display: none; }
   .dcf-narrow { display: inline; }
   dialog.dcf-dialog { width: 100vw; max-width: 100vw; height: 100vh; height: 100dvh; border-radius: 0; border: 0; margin: 0; }
@@ -925,9 +939,14 @@ dialog.dcf-dialog .lightbox-close { position: static; float: none; margin: 0; fl
 /* ── responsive: tablets & phones ────────────────────────────────────────── */
 @media (max-width: 1024px) {
   .about-grid { grid-template-columns: 1fr; }
-  .card-valuation, .card-ai { grid-column: 1 / -1; }
-  .card-income, .card-credit { grid-column: span 6; }
-  .card-tech { grid-column: 1 / -1; }
+  /* one column in reading order: valuation → AI → grades (side by side on a tablet) → technicals */
+  .result-col { display: contents; }
+  .result-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: stretch; }
+  .result-grid .card { grid-column: 1 / -1; }
+  .card-valuation { order: 1; } .card-ai { order: 2; }
+  .card-income { order: 3; } .card-credit { order: 4; } .card-tech { order: 5; }
+  .result-grid .card-income, .result-grid .card-credit { grid-column: span 1; }
+  .pf-grid { grid-template-columns: minmax(0, 1fr); }
 }
 
 @media (max-width: 700px) {
@@ -956,11 +975,9 @@ dialog.dcf-dialog .lightbox-close { position: static; float: none; margin: 0; fl
   .hint { font-size: .8rem; }
   .recent button { min-height: 40px; padding: 8px 14px; }
   .panel-head { flex-direction: column; gap: 2px; }
-  .result-grid { grid-template-columns: 1fr; gap: 12px; }
-  .result-grid > .card { grid-column: 1 / -1; }
-  /* phone reading order: valuation → AI → grades → technicals */
-  .card-valuation { order: 1; } .card-ai { order: 2; }
-  .card-income { order: 3; } .card-credit { order: 4; } .card-tech { order: 5; }
+  .result-grid, .tech-cols { grid-template-columns: minmax(0, 1fr); }
+  .result-grid { gap: 12px; }
+  .tech-cols .sub-h { margin-top: 16px; }
   .rh-ticker { font-size: 2rem; }
   .home-btn { padding: 7px 10px; font-size: .72rem; }
   body:not(.verbose) .chips { flex-wrap: nowrap; }  /* Home and the AI dot share one row */
