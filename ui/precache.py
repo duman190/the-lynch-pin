@@ -10,9 +10,9 @@ finished. Pre-cache lookups are not visitors': they don't count on the stats pag
 do spend the usual Yahoo calls and, with enrichment on, FMP requests (within the portal's 24 h cap, ui/fmp_budget.py).
 
 The overviews are written by the pre-cache's own client (--cache-llm-url, --cache-llm-reasoning: by default
-Qwen4-35B-A3B on switchboard port 8001 with ``xhigh`` reasoning, 4 streams at once, zero model swaps) while it answers,
-else by the online model. Once the run is over, the online model (--llm-url) is primed again so the morning's first
-visitor gets a warm prefix cache (and, if a separate overnight model was configured, the swap back happens now).
+Muse Glimmer 1.5 on switchboard port 8000 with ``xhigh`` reasoning, 4 streams at once, zero model swaps) while it
+answers, else by the online model. Once the run is over, the online model (--llm-url) is primed again so the morning's
+first visitor gets a warm prefix cache (and, if a separate overnight model was configured, the swap back happens now).
 """
 import datetime as _dt
 import threading

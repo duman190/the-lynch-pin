@@ -1092,17 +1092,17 @@ def parse_args(argv=None):
     p.add_argument("--lan", action="store_true", default=s.lan,
                    help="listen on all interfaces so phones on the same private network can connect")
     p.add_argument("--llm-url", default=s.llm_base_url,
-                   help="the online model's OpenAI-compatible base URL (default: port 8001 of LYNCH_SWITCHBOARD, "
-                        "Qwen4-35B-A3B; without it LM Studio's http://127.0.0.1:1234)")
+                   help="the online model's OpenAI-compatible base URL (default: port 8000 of LYNCH_SWITCHBOARD, "
+                        "Muse Glimmer 1.5; without it LM Studio's http://127.0.0.1:1234)")
     p.add_argument("--llm-model", default=s.llm_model,
-                   help="model id (default mlx-community/Qwen4-35B-A3B-4bit with LYNCH_SWITCHBOARD; '' = the first model "
+                   help="model id (default glimmer_1_5 with LYNCH_SWITCHBOARD; '' = the first model "
                         "the server lists)")
     p.add_argument("--cache-llm-url", default=s.cache_llm_base_url, metavar="URL",
                    help="the nightly pre-cache's model: its AI overviews are written there with --cache-llm-reasoning "
-                        "and --precache-parallel streams, then --llm-url is primed again (default: port 8001 of "
-                        "LYNCH_SWITCHBOARD, Qwen4-35B-A3B; '' = the online model)")
+                        "and --precache-parallel streams, then --llm-url is primed again (default: port 8000 of "
+                        "LYNCH_SWITCHBOARD, Muse Glimmer 1.5; '' = the online model)")
     p.add_argument("--cache-llm-model", default=s.cache_llm_model,
-                   help="model id at --cache-llm-url (default mlx-community/Qwen4-35B-A3B-4bit with LYNCH_SWITCHBOARD; "
+                   help="model id at --cache-llm-url (default glimmer_1_5 with LYNCH_SWITCHBOARD; "
                         "'' = the first model it lists)")
     p.add_argument("--cache-llm-reasoning",
                    choices=("off", "on", "none", "low", "medium", "high", "xhigh"),
@@ -1124,8 +1124,8 @@ def parse_args(argv=None):
                    help="ask LM Studio to load the model with --llm-ctx before the first request")
     p.add_argument("--llm-rpm", type=int, default=s.llm_rpm, metavar="N",
                    help=f"low watermark: AI overviews a minute the local model is given (default {s.llm_rpm}: "
-                        "Looped Qwen4-35B-A3B on the M6's Splash with --llm-reasoning low and --llm-parallel 4; 18 with "
-                        "reasoning off, 20 for Qwen3.8-27B). Above it, Gemini; above --llm-rpm + --gemini-rpm, "
+                        "Muse Glimmer 1.5 on the M6 with --llm-reasoning low and --llm-parallel 4; 6 for Looped "
+                        "Qwen4-35B-A3B at low, 18 at off). Above it, Gemini; above --llm-rpm + --gemini-rpm, "
                         "the Quick overview with a Retry AI button")
     p.add_argument("--gemini-model", default=s.gemini_model,
                    help="Gemini model for overviews above the low watermark (default gemini-flash-lite-latest; "
@@ -1147,7 +1147,7 @@ def parse_args(argv=None):
                         "(default 50; 0 = off; needs the stats page, i.e. --lan or --public)")
     p.add_argument("--precache-parallel", type=int, default=s.precache_parallel, metavar="N",
                    help=f"tickers warmed at once by the nightly pre-cache (default {s.precache_parallel}: matches "
-                        "Splash's 4-stream batch on Qwen4-35B-A3B)")
+                        "the switchboard's 4-stream batch)")
     p.add_argument("--benchmark", default=s.benchmark, help="index for the 6M edge backtest (default SPY)")
     p.add_argument("--edge", action="store_true", default=s.edge,
                    help="run the 6M directional edge backtest for each ticker (off by default: ~2.5 s of CPU a lookup)")

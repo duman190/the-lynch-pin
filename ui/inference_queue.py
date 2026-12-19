@@ -3,9 +3,9 @@
 Each new AI overview request (a ticker without one today) is admitted against two watermarks on the AI request
 rate over the last minute:
 
-  up to the low watermark    → the local model. ``low`` (--llm-rpm, default 6: Looped Qwen4-35B-A3B on the M6's Splash
-                               with --llm-reasoning low and 4 streams, measured with ui/tests/inference_bench.py; 18 with
-                               reasoning off, 20 for Qwen3.8-27B); at most
+  up to the low watermark    → the local model. ``low`` (--llm-rpm, default 4: Muse Glimmer 1.5 on the M6 with
+                               --llm-reasoning low and 4 streams, measured with ui/tests/inference_bench.py; 6 for
+                               Looped Qwen4-35B-A3B at low, 18 at off); at most
                                ``low`` are waiting or being written at once, so a model slower than its setting never
                                builds more than about a minute of backlog.
   low … high watermark       → offloaded to Gemini (ui/gemini.py): ``gemini_rpm`` a minute (Google's free-tier
