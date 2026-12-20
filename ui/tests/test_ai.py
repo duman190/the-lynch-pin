@@ -39,7 +39,7 @@ def settings(tmp_path, lm):
 
 
 def test_switchboard_defaults(monkeypatch, tmp_path):
-    """With LYNCH_SWITCHBOARD (the Mac mini's address, kept out of the repo) both online (reasoning low, 4/min) and
+    """With LYNCH_SWITCHBOARD (the Mac mini's address, kept out of the repo) both online (reasoning low, 8/min) and
     nightly pre-cache (reasoning xhigh, 4 at a time) use Muse Glimmer 1.5 on port 8000 (zero model swaps); outside
     the environment it is read from a git-ignored activate script. conftest sets it empty: LM Studio's defaults, no
     pre-cache model."""
@@ -50,7 +50,7 @@ def test_switchboard_defaults(monkeypatch, tmp_path):
     assert (s.llm_base_url, s.llm_model) == ("http://100.64.0.1:8000", "glimmer_1_5")
     assert (s.cache_llm_base_url, s.cache_llm_model, s.cache_llm_reasoning, s.precache_parallel) == (
         "http://100.64.0.1:8000", "glimmer_1_5", "xhigh", 4)
-    assert (s.llm_rpm, s.llm_parallel, s.llm_reasoning) == (4, 4, "low")  # Muse Glimmer 1.5 (low) 1-minute point
+    assert (s.llm_rpm, s.llm_parallel, s.llm_reasoning) == (8, 4, "low")  # Muse Glimmer 1.5 (low) 1-minute point
     monkeypatch.setenv("LYNCH_LLM_BASE_URL", "http://10.0.0.5:1234")  # an explicit setting wins
     monkeypatch.setenv("LYNCH_CACHE_LLM_URL", "")                     # "" = the online model pre-caches
     s = Settings()

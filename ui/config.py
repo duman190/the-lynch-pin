@@ -153,12 +153,12 @@ class Settings:
     llm_parallel: int = field(default_factory=lambda: _env_int("LYNCH_LLM_PARALLEL", 4))
     # Ask LM Studio to (JIT-)load the model with llm_ctx context before the first request.
     llm_autoload: bool = field(default_factory=lambda: _env_bool("LYNCH_LLM_AUTOLOAD"))
-    # Inference queue (ui/inference_queue.py). Low watermark: AI overviews per minute the local model is given. 4 is
+    # Inference queue (ui/inference_queue.py). Low watermark: AI overviews per minute the local model is given. 8 is
     # Muse Glimmer 1.5 (glimmer_1_5) on the M6's muse-inference with --llm-reasoning low and --llm-parallel 4: a
     # 1-minute burst of 4 all finished within 41.9 s (6/min crossed at 73.4 s; Looped Qwen4-35B-A3B is 6/min at low,
     # 18/min at off; ui/README.md, "Benchmark: the M6 Mac mini"). Above it, overviews go to Gemini up to gemini_rpm
     # (high watermark = llm_rpm + gemini_rpm); above that, the Quick overview.
-    llm_rpm: int = field(default_factory=lambda: _env_int("LYNCH_LLM_RPM", 4))
+    llm_rpm: int = field(default_factory=lambda: _env_int("LYNCH_LLM_RPM", 8))
     # Gemini offload (ui/gemini.py): on when GEMINI_API_KEY is set. Free tier: 15 requests a minute per model
     # (Google's 429 names the quota); 975 a day leaves room for the daily scans' backup tier.
     gemini: bool = field(default_factory=lambda: _env_bool("LYNCH_GEMINI", True))
