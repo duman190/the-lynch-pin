@@ -202,6 +202,23 @@ def _short(model_id):
     return s[:32]
 
 
+def _slug_key(model_id):
+    """Alphanumeric-only last path segment, for matching a short name to a listed id: 'glimmer_1_5' and
+    'meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K' both reduce to keys containing 'glimmer15'."""
+    return re.sub(r"[^a-z0-9]", "", (model_id or "").split("/")[-1].lower())
+
+
+def _resolve_model(configured, ids):
+    """The listed id for a short model name, or None. The switchboard's muse-inference serves Muse Glimmer 1.5
+    only under its full id, while the portal defaults to 'glimmer_1_5'; only an unambiguous (single) slug match
+    resolves, so a genuinely absent model stays unavailable."""
+    want = _slug_key(configured)
+    if len(want) < 4:
+        return None
+    hits = [i for i in ids if len(_slug_key(i)) >= 4 and (want in _slug_key(i) or _slug_key(i) in want)]
+    return hits[0] if len(hits) == 1 else None
+
+
 REASONING_EFFORTS = ("low", "medium", "high", "xhigh")
 REASONING_CHOICES = ("off", "on", "none", *REASONING_EFFORTS)
 
@@ -246,8 +263,10 @@ class LocalLLMClient:
         if s.llm_model:
             model = s.llm_model
             info = next((m for m in native if m.get("id") == model), None)
+            if info is None and model not in ids:
+                model = _resolve_model(model, ids) or model
             if info is None and model not in ids:  # /v1/models alone is authoritative for "downloaded"
-                return {"available": False, "reason": f"model '{model}' is not available in LM Studio",
+                return {"available": False, "reason": f"model '{s.llm_model}' is not available in LM Studio",
                         "models": ids[:20]}
             if info and info.get("state") == "loaded":
                 ctx_loaded = info.get("loaded_context_length")

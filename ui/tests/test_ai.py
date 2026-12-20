@@ -162,6 +162,20 @@ def test_status_probes_loaded_jit_missing_and_offline(settings, lm, monkeypatch)
     assert st["available"] is False and "not reachable" in st["reason"] and st["ctx"] == 65536
 
 
+def test_short_model_name_resolves_to_listed_id(settings, lm):
+    """A short name resolves to the id /v1/models actually lists — the switchboard's muse-inference serves Muse
+    Glimmer 1.5 only as 'meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K', not as the portal's 'glimmer_1_5' —
+    and generation sends the resolved id."""
+    settings.llm_model = "qwen3_30b_a3b"
+    c = L.LocalLLMClient(settings)
+    st = c.status()
+    assert st["available"] and st["model"] == fake_lmstudio.MODEL
+    text, meta = c.generate("- MSFT: PE 28")
+    assert meta["model"] == fake_lmstudio.MODEL
+    chats = [r for p, r in lm[1]["requests"] if p == "/v1/chat/completions"]
+    assert chats[-1]["model"] == fake_lmstudio.MODEL
+
+
 def test_generate_streams_with_metrics_and_separates_reasoning(settings, lm):
     seen = []
     c = L.LocalLLMClient(settings)
