@@ -273,9 +273,9 @@ Measured cost:
 | `--port` | `LYNCH_UI_PORT` | `8765` |
 | `--lan` | `LYNCH_UI_LAN=1` | off (loopback) |
 | | `LYNCH_SWITCHBOARD` | none: the Mac mini's inference switchboard, e.g. `http://<mini-tailscale-ip>`, from the environment or else an `export` line in `venv-portal/bin/activate` / `venv/bin/activate` (git-ignored: the address never goes in the repo). It sets the defaults of the four flags below |
-| `--llm-url` | `LYNCH_LLM_BASE_URL` | port 8000 of `LYNCH_SWITCHBOARD` (Muse Glimmer 1.5 on `muse-inference`); without it `http://127.0.0.1:1234` (LM Studio) |
-| `--llm-model` | `LYNCH_LLM_MODEL` | `glimmer_1_5` with `LYNCH_SWITCHBOARD`; without it, or `''`: *(auto: first loaded model)* |
-| `--cache-llm-url` | `LYNCH_CACHE_LLM_URL` | port 8000 of `LYNCH_SWITCHBOARD` (Muse Glimmer 1.5 on `muse-inference`); without it, or `''`: none. The nightly pre-cache's endpoint: it writes the pre-cache's AI overviews at `--cache-llm-reasoning` (`xhigh`) with `--precache-parallel` (`4`) streams, then the online model is primed again (see *Overnight: Muse Glimmer 1.5 at xhigh writes the pre-cache*) |
+| `--llm-url` | `LYNCH_LLM_BASE_URL` | port 8000 of `LYNCH_SWITCHBOARD` (Muse Glimmer 1.5 on Splash 1.9.0); without it `http://127.0.0.1:1234` (LM Studio) |
+| `--llm-model` | `LYNCH_LLM_MODEL` | `glimmer_1_5` with `LYNCH_SWITCHBOARD` (auto-resolved to port 8000's `meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K`); without it, or `''`: *(auto: first loaded model)* |
+| `--cache-llm-url` | `LYNCH_CACHE_LLM_URL` | port 8000 of `LYNCH_SWITCHBOARD` (Muse Glimmer 1.5 on Splash 1.9.0); without it, or `''`: none. The nightly pre-cache's endpoint: it writes the pre-cache's AI overviews at `--cache-llm-reasoning` (`xhigh`) with `--precache-parallel` (`4`) streams, then the online model is primed again (see *Overnight: Muse Glimmer 1.5 at xhigh writes the pre-cache*) |
 | `--cache-llm-model` | `LYNCH_CACHE_LLM_MODEL` | `glimmer_1_5` with `LYNCH_SWITCHBOARD`; without it, or `''`: *(auto: first model `--cache-llm-url` lists)* |
 | `--cache-llm-reasoning` | `LYNCH_CACHE_LLM_REASONING` | `xhigh`: thinking effort (`off`/`none`/`on`/`low`/`medium`/`high`/`xhigh`) for nightly pre-cache overviews |
 | `--no-cache-llm` | | the online model writes the pre-cache's overviews too (at `--llm-reasoning`) |
@@ -284,7 +284,7 @@ Measured cost:
 | `--llm-reasoning` | `LYNCH_LLM_REASONING` | `low` (`off`/`none` sends `reasoning_effort: "none"`; `low`…`xhigh` sends that effort; `on` keeps the server default) |
 | `--llm-autoload` | `LYNCH_LLM_AUTOLOAD=1` | off (asks LM Studio to load the model with `--llm-ctx`) |
 | `--llm-parallel` | `LYNCH_LLM_PARALLEL` | `4` AI overviews generated at once: the switchboard admits 4 per Splash model (see *Local AI tuning*) |
-| `--llm-rpm` | `LYNCH_LLM_RPM` | `4`: low watermark, AI overviews a minute the local model is given (Muse Glimmer 1.5 at `reasoning=low`). Measured on the M6 with `--llm-parallel 4`: **4** for Muse Glimmer 1.5 `low` (~4.6–5.5 sustained), **6** for Looped Qwen4-35B-A3B `low` (~6 sustained), **18** for Looped Qwen4-35B-A3B `off` (~15–16 sustained), **20** for archived 27B and Inkling-2-Mini (~16 sustained); **5** for Flash-Next on Splash with `--llm-parallel 1` (see *Benchmark: the M6 Mac mini*) |
+| `--llm-rpm` | `LYNCH_LLM_RPM` | `8`: low watermark, AI overviews a minute the local model is given (Muse Glimmer 1.5 on Splash 1.9.0 at `reasoning=low`). Measured on the M6 with `--llm-parallel 4`: **8** for Muse Glimmer 1.5 `low` (~7.4–7.6 sustained), **18** for Muse Glimmer 1.5 `off` (~14.5 sustained), **6** for Looped Qwen4-35B-A3B `low` (~7.1 sustained), **20** for Looped Qwen4-35B-A3B `off` (~15.4 sustained), **20** for archived 27B and Inkling-2-Mini (~16 sustained); **5** for Flash-Next on Splash with `--llm-parallel 1` (see *Benchmark: the M6 Mac mini*) |
 | `--gemini-model` | `LYNCH_GEMINI_MODEL` | `gemini-flash-lite-latest`: offload above the low watermark, with `GEMINI_API_KEY` set |
 | `--gemini-rpm` / `--gemini-rpd` | `LYNCH_GEMINI_RPM` / `LYNCH_GEMINI_RPD` | `15` a minute (the free tier's limit per model) / `975` a Pacific day (room for the daily scans' backup tier) |
 | `--no-gemini` | `LYNCH_GEMINI=0` | Gemini offload on when `GEMINI_API_KEY` is set |
@@ -325,7 +325,7 @@ Every new AI overview request (a ticker without one today) is admitted by `ui/in
 
 | Requests in the last minute | Who writes the overview |
 |---|---|
-| up to the **low watermark** (`--llm-rpm`, default 4) | the local model; at most that many waiting or being written at once, so a model slower than its setting never builds more than about a minute of backlog |
+| up to the **low watermark** (`--llm-rpm`, default 8) | the local model; at most that many waiting or being written at once, so a model slower than its setting never builds more than about a minute of backlog |
 | low … **high watermark** (= `--llm-rpm` + `--gemini-rpm`) | **Gemini** (`--gemini-model`, default `gemini-flash-lite-latest`) through its OpenAI-compatible API, streamed like the local model, at most 15 a minute and 975 a Pacific day (`ui/gemini.py`) |
 | above the high watermark | nobody for now: the page shows the rule-based **Quick overview** with **↻ Retry AI**, which counts down `retry_after` (when a slot frees up) |
 
@@ -338,9 +338,9 @@ Every new AI overview request (a ticker without one today) is admitted by `ui/in
 - **No reasoning switch for Gemini.** Flash-Lite doesn't think, and the API refuses any attempt to turn thinking off (400 for `reasoning_effort: "none"` and for `thinking_budget: 0`). A refused request still counts: sending it once cost one of the minute's 15 and the 15th request got a 429. `"minimal"` is accepted but turned a ~1 s first token into ~7 s.
 - `/api/health` shows the queue under `cache.inference`: watermarks, last minute's local and paused requests, Gemini's minute and day. The stats page charts where overviews came from (see *Stats page*).
 
-### Benchmark: the M6 Mac mini (2026-12-18)
+### Benchmark: the M6 Mac mini (2026-12-21)
 
-Port 8000 now runs **Meta `Muse Glimmer 1.5`** (`glimmer_1_5`, INT4 QAT + DFlash2 on `muse-inference` 0.1.0rc6, 128K `q4_gs32_zpf16` KV, 17.3 GB RSS, `474` cached system-prompt tokens, `reasoning_effort` in `low`–`xhigh`, up to 4 concurrent sessions), measured on **2026-12-18** alongside the 2026-12-16 M6 loopback runs for **Looped `Qwen4-35B-A3B-4bit`** (port 8001, `default_t3` + `nvfp4` KV on Splash 1.8.1, 400K ctx / 262K RAM KV and 100% routed experts in RAM with `iogpu.wired_limit_mb=27648`; `352` cached tokens), the 2026-12-06 Splash 1.7.7 runs for stock `Qwen4-35B-A3B` and `Qwen3.8-Flash-Next`, and the 2026-12-01 Splash 1.7.4 runs for archived `Qwen3.8-27B` and `Inkling-2-Mini`.
+Both port 8000 (**Meta `Muse Glimmer 1.5`**, `meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K`, `int8` KV, 921K RAM-resident KV, ANE FFN split, vision + video, `448` cached system-prompt tokens) and port 8001 (**Looped `Qwen4-35B-A3B-4bit`**, `default_t3` + `nvfp4` KV, 400K ctx / 289K RAM KV, 100% routed experts in RAM with `iogpu.wired_limit_mb=27648`, `352` cached tokens) now run on **Splash 1.9.0**, measured on **2026-12-20/21** alongside the earlier `muse-inference` 0.1.0rc6 (2026-12-18), Splash 1.8.1 (2026-12-16), Splash 1.7.7 (2026-12-06), and Splash 1.7.4 (2026-12-01) runs.
 
 `ui/tests/inference_bench.py` sends AI overview requests at a fixed rate through the portal's real `JobManager`:
 - **Prompts.** Every request is a different ticker, and no ticker seen by a model is reused on that model the same day (`cached_tokens` verified equal to the system prompt on every request: 288 on the Qwens, 320 on Inkling-2-Mini).
@@ -362,11 +362,20 @@ Gemini's line is from the four 2026-10-07 runs (Flash-Lite at 15 a minute, n=60)
 
 | Model | Low watermark | Local overviews | Started / done by 1:00 | TTFT p50 / p90 / max | Total p50 / p90 / max | Tok/s per stream |
 |---|---|---|---|---|---|---|
-| Muse Glimmer 1.5 `glimmer_1_5` `low` *(2026-12-18, `muse-inference` 0.1.0rc6, default)* | **4/min** | 4/4 | 4 / 4 | 21.6 / 24.8 / 24.8 s | 40.3 / 41.9 / **41.9 s** | 20 |
+| Muse Glimmer 1.5 `INT4-Q4_K` `low` *(2026-12-20, Splash 1.9.0, default)* | 6/min | 6/6 | 6 / 6 | 16.9 / 33.6 / 33.6 s | 31.8 / 42.3 / 42.3 s | 32 |
+| | **8/min** | 8/8 | 8 / 7 | 22.1 / 46.1 / 46.1 s | 36.3 / 56.2 / **56.2 s** | 33 |
+| | 10/min | 10/10 | 8 / 7 | 35.8 / 55.0 / 61.5 s | 44.5 / 65.5 / 71.3 s | 32 |
+| Muse Glimmer 1.5 `INT4-Q4_K` `off` *(2026-12-20/21, Splash 1.9.0)* | 16/min | 16/16 | 16 / 12 | 16.3 / 39.4 / 42.1 s | 32.6 / 53.3 / 54.0 s | 24 |
+| | **18/min** | 18/18 | 16 / 13 | 22.3 / 41.8 / 44.3 s | 34.8 / 52.7 / **54.1 s** | 26 |
+| | 20/min | 20/20 | 16 / 12 | 24.1 / 48.0 / 51.2 s | 38.7 / 59.9 / 62.6 s | 24 |
+| Muse Glimmer 1.5 `glimmer_1_5` `low` *(2026-12-18, `muse-inference` 0.1.0rc6)* | **4/min** | 4/4 | 4 / 4 | 21.6 / 24.8 / 24.8 s | 40.3 / 41.9 / **41.9 s** | 20 |
 | | 6/min | 6/6 | 4 / 4 | 29.8 / 58.2 / 58.2 s | 53.9 / 73.4 / 73.4 s | 21 |
+| Looped Qwen4-35B-A3B `default_t3` `low` *(2026-12-21, Splash 1.9.0)* | 8/min | 8/8 | 8 / 4 | 23.7 / 47.7 / 47.7 s | 37.8 / 60.3 / 60.3 s | 39 |
 | Looped Qwen4-35B-A3B `default_t3` `low` *(2026-12-16, M6 loopback, Splash 1.8.1)* | **6/min** | 6/6 | 6 / 6 | 13.6 / 44.6 / 44.6 s | 31.5 / 51.3 / **51.3 s** | 39 |
 | | 8/min *(100% experts, `iogpu=27648`)* | 8/8 | 7 / 5 | 24.7 / 56.9 / 56.9 s | 42.4 / 64.8 / 64.8 s | 37 |
 | | 10/min *(100% experts, `iogpu=27648`)* | 10/10 | 6 / 4 | 40.9 / 73.0 / 81.5 s | 55.3 / 85.2 / 86.8 s | 37 |
+| Looped Qwen4-35B-A3B `default_t3` `off` *(2026-12-21, Splash 1.9.0)* | **20/min** | 20/20 | 17 / 13 | 25.8 / 43.8 / 45.3 s | 37.7 / 55.4 / **55.6 s** | 35 |
+| | 24/min | 24/24 | 18 / 14 | 21.8 / 50.1 / 56.4 s | 34.5 / 62.8 / 66.6 s | 34 |
 | Looped Qwen4-35B-A3B `default_t3` `off` *(2026-12-16, M6 loopback, Splash 1.8.1)* | **18/min** | 18/18 | 16 / 12 | 21.3 / 42.0 / 42.2 s | 34.3 / 53.7 / **54.0 s** | 32 |
 | | 20/min | 20/20 | 15 / 11 | 22.1 / 46.1 / 54.9 s | 36.5 / 59.5 / 62.6 s | 32 |
 | | 24/min *(100% experts, `iogpu=27648`)* | 24/24 | 16 / 13 | 28.5 / 57.4 / 65.4 s | 44.0 / 68.7 / 74.8 s | 33 |
@@ -393,12 +402,15 @@ Gemini's line is from the four 2026-10-07 runs (Flash-Lite at 15 a minute, n=60)
 No local request failed or returned a partial reply in any 2026-12-06 run (189/189 complete across Qwen4-35B-A3B `low`/`off` and Flash-Next). Median replies were 1,035–1,159 total tokens (526–652 reasoning) on Qwen4-35B-A3B `low`, 458–482 on Qwen4-35B-A3B `off`, 270–295 on Qwen3.8-27B, 343–372 on Inkling-2-Mini, and 260–288 on Flash-Next.
 
 **Reading the table:**
-- **Muse Glimmer 1.5 `glimmer_1_5` `reasoning=low` (port 8000, `muse-inference` 0.1.0rc6, online default): 4/min** (slowest **41.9 s**, all 4 done by 1:00; 6/min crossed the minute at 73.4 s max, p50 53.9 s).
-  - Sustains **~4.6–5.5 overviews a minute** (~20–21 tok/s per stream across 4 streams, ~80 tok/s aggregate, `cached_tokens: 474` on every request, 774–843 median total tokens with 422–510 reasoning tokens). Solo overviews run **22.5–33.1 s** warm (`31–34 tok/s`, ~1.2 s thinking TTFT) with tighter, more precise ~350-token answers than Qwen4. With Gemini's 15/min offload, the high watermark is **19/min** (expected to speed up once Splash Issue #1328 adds native M6 kernels).
-- **Looped Qwen4-35B-A3B `default_t3` `reasoning=low` (port 8001, Splash 1.8.1): 6/min** (2026-12-16 M6 loopback: slowest **51.3 s**, all 6 done by 1:00; with `iogpu.wired_limit_mb=27648` keeping 100% of routed experts in RAM, `8/min` dropped from 69.2 s → **64.8 s** max and 49.6 s → **42.4 s** p50, and solo jumped to **75.6–81.6 tok/s**, while 4-stream decode remains GPU compute-bound at ~37 tok/s × 4 so **6/min** stays the cleanest sub-60s watermark).
-  - Sustains **~6 overviews a minute** (~36–39 tok/s per stream across 4 streams, `cached_tokens: 352` on every request, 1,064–1,190 median total tokens with 500–604 reasoning tokens; 0 swap growth across all co-located services). Solo overviews run **13.0–17.5 s** (75–79 tok/s, ~0.58 s thinking TTFT) with the sharpest Lynch prose and zero contradictions. With Gemini's 15/min offload, the high watermark is **21/min**.
-- **Looped Qwen4-35B-A3B `default_t3` `reasoning=off` (port 8001, Splash 1.8.1): 18/min** (2026-12-16 M6 loopback: slowest **54.0 s**, p50 34.3 s; 20/min crossed slightly at 62.6 s max / 59.5 s p90; 2026-12-14 Tailscale run: 45.8 s / 61.2 s).
-  - Sustains **~14–16 overviews a minute** (~32 tok/s per stream across 4 streams, ~125 tok/s aggregate, 441–458 median tokens, 8.5–8.7 s solo at 0.61–0.66 s TTFT). Because `default_t3` runs 3 latent passes per token, `off` is cleaner than stock Qwen4 `off` (`24/24` complete, `0/24` verdict labels/markdown/leaks) and gives **3× the RPM** of `low` (`33/min` with Gemini) if you want higher throughput.
+- **Muse Glimmer 1.5 `INT4-Q4_K` `reasoning=low` (port 8000, Splash 1.9.0, online default): 8/min** — **2× `muse-inference`'s 4/min watermark** (slowest **56.2 s**, 8/8 complete, 8 started / 7 done by 1:00; `6/min` finished in **42.3 s** max, 6/6 done by 1:00; `10/min` crossed at 71.3 s).
+  - Sustains **~7.4–7.6 overviews a minute** (~32–33 tok/s per stream across 4 streams, ~130 tok/s aggregate, `cached_tokens: 448` on every request, 734–874 median total tokens with 410–528 reasoning tokens). Warm solo overviews run **14.5–23.3 s** (`40.5–48.0 tok/s`, ~1.2–1.7 s thinking TTFT). With Gemini's 15/min offload, the high watermark is **23/min**.
+- **Muse Glimmer 1.5 `INT4-Q4_K` `reasoning=off` (`none`, port 8000, Splash 1.9.0): 18/min** (slowest **54.1 s**; `16/min`: **54.0 s**; `20/min` crossed at 62.6 s).
+  - Sustains **~14.4–14.5 overviews a minute** (~24–26 tok/s per stream across 4 streams, 330–344 median tokens, **8.3–12.2 s** solo at **33.5–49.8 tok/s** and 1.3–1.7 s TTFT, `cached_tokens: 448`).
+- **Muse Glimmer 1.5 `INT4-Q4_K` `reasoning=xhigh` (port 8000, Splash 1.9.0, overnight default, 4-ticker solo test on `NVDA, KO, INTC, ADBE`):** **90.0–133.2 s** solo (median **100.6 s**, **49.2–55.3 tok/s**, 4,338–6,048 reasoning + 335–420 content tok, `cached_tokens: 448`, `4/4` complete & verbatim target) — **~1.9–2.2× faster** than `muse-inference` 0.1.0rc6 (160–213 s solo, 29–32 tok/s).
+- **Looped Qwen4-35B-A3B `default_t3` `reasoning=low` (port 8001, Splash 1.9.0):** `8/min` dropped from 64.8 s → **60.3 s** max (p50 37.8 s, ~7.1 ovw/min sustained, ~39 tok/s/stream, 1,210 median tokens with 666 reasoning tokens, `cached_tokens: 352`), so **6/min** remains the strict sub-60s watermark (2026-12-16 Splash 1.8.1 M6 loopback: **51.3 s** max).
+- **Looped Qwen4-35B-A3B `default_t3` `reasoning=off` (`none`, port 8001, Splash 1.9.0): 20/min** (up from 18/min on Splash 1.8.1; slowest **55.6 s**, 20/20 complete; `24/min` improved from 74.8 s → **66.6 s** max / 34.5 s p50).
+  - Sustains **~15.3–15.4 overviews a minute** (~34–35 tok/s per stream across 4 streams, 440–454 median tokens, **7.1–7.9 s** solo at **72.5–75.7 tok/s** and 0.63–0.73 s TTFT, `cached_tokens: 352`).
+- **Looped Qwen4-35B-A3B `default_t3` `reasoning=xhigh` (port 8001, Splash 1.9.0, 4-ticker solo test on `NVDA, KO, INTC, ADBE`):** **18.3–29.8 s** solo (median **21.7 s**, **79.0–86.9 tok/s**, 779–1,879 reasoning + 485–610 content tok, `cached_tokens: 352`, `4/4` complete & verbatim target).
 - **Stock Qwen4-35B-A3B (non-looped, Splash 1.7.7, 2026-12-06):** `12/min` at `reasoning=low` (53.4 s max, ~10.9/min sustained, ~58 tok/s/stream) and `40/min` at `reasoning=off` (54.4 s max, ~23–24/min sustained, ~49–51 tok/s/stream).
 - **Qwen3.8-27B (port 8000, Splash 1.7.4): 20/min** (up from 12/min on 2026-10-27; slowest **51.9 s**; 24/min crosses the minute at **61.8 s**).
   - It sustains **~16 overviews a minute** (~22 tok/s × 4 streams, aggregate decode up to 102 tok/s, ~36% draft acceptance, ~465–485 tok/s prefill, `claim_wait: 0` on Splash 1.7.4).
@@ -430,15 +442,15 @@ The switchboard's README has the raw engine speeds.
 
 One overview = **prefill** (≈ time to first token) + **decode** (reply tokens ÷ tokens/s). One request at a time, primed cache, ~660-800-token prompts (single-stream runs of the benchmark above):
 
-| | Looped Qwen4 `low` (Splash 1.8.1) | Looped Qwen4 `off` (Splash 1.8.1) | 27B dense (Splash) | Inkling-2-Mini (Splash) | Flash-Next Q2_0 (Splash) |
-|---|---|---|---|---|---|
-| Time to first token | 0.57-0.74 s *(thinking)* | 0.67-1.20 s | 0.9-1.2 s | 0.41-0.55 s | 2.9-3.3 s |
-| Decode, one stream | 70-82 tok/s | 61-72 tok/s | 32-42 tok/s | 46-57 tok/s | 34-38 tok/s |
-| Decode, per stream at 4 at once | ~36-37 tok/s | ~31-33 tok/s | ~22 tok/s | ~26-27 tok/s | — (one at a time) |
-| Time per overview, alone | 12.5-29.5 s | 6.5-10.2 s | 6.5-10.1 s | 5.7-8.6 s | 9.3-11.6 s |
-| Overviews a minute, sustained | ~6 | ~15-16 | ~16 | ~16 | ~5.5 |
+| | Muse Glimmer 1.5 `low` (Splash 1.9.0) | Muse Glimmer 1.5 `off` (Splash 1.9.0) | Muse Glimmer 1.5 `xhigh` (Splash 1.9.0) | Looped Qwen4 `low` (Splash 1.9.0) | Looped Qwen4 `off` (Splash 1.9.0) | Looped Qwen4 `xhigh` (Splash 1.9.0) |
+|---|---|---|---|---|---|---|
+| Time to first token | 1.24–1.74 s *(thinking)* | 1.32–1.72 s | 1.32–1.63 s *(thinking)* | 0.66–0.98 s *(thinking)* | 0.63–0.73 s | 0.52–0.80 s *(thinking)* |
+| Decode, one stream | 40.5–48.0 tok/s | 33.5–49.8 tok/s | 49.2–55.3 tok/s | 76.7–80.2 tok/s | 72.5–75.7 tok/s | 79.0–86.9 tok/s |
+| Decode, per stream at 4 at once | ~32–33 tok/s | ~24–26 tok/s | — | ~39 tok/s | ~34–35 tok/s | — |
+| Time per overview, alone | 14.5–23.3 s | 8.3–12.2 s | 90.0–133.2 s | 21.8–22.9 s | 7.1–7.9 s | 18.3–29.8 s |
+| Overviews a minute, sustained | ~7.4–7.6 | ~14.5 | ~0.5 *(solo)* | ~7.1 | ~15.3–15.4 | ~2.8 *(solo)* |
 
-**Prefix cache.** The static instructions come first, as the system message, so they cost nothing after warm-up and only the per-ticker data is prefilled. On Splash every overview reports `cached_tokens: 288` on all three Qwens (including Flash-Next now that it runs on Splash 1.7.7) and `320` on Inkling-2-Mini (see *Serving* below for why the portal primes it).
+**Prefix cache.** The static instructions come first, as the system message, so they cost nothing after warm-up and only the per-ticker data is prefilled. On Splash every overview reports `cached_tokens: 448` on Muse Glimmer 1.5, `352` on Looped Qwen4-35B-A3B (`288` on earlier shorter prompts), and `320` on Inkling-2-Mini (see *Serving* below for why the portal primes it).
 
 ### The prompt (`ui/llm.py`: `PORTAL_SYSTEM` + `portal_data()`)
 
@@ -490,7 +502,7 @@ Speeds are in the table above.
 - It paraphrases the verdict ("seems optimistic" rather than "a stretch"), sometimes writes a sentence that doesn't make sense ("assumes a significant margin of safety"), and tends to skip what the math demands operationally.
 - It once skipped the "🤖:" label but labelled the other two sections. The parser now treats unlabelled text before the first label as the overview, instead of dropping it ("partial reply").
 
-**Pick:** **Muse Glimmer 1.5 (`glimmer_1_5`)** with `--llm-parallel 4` is the default both online (`--llm-reasoning low`, `--llm-rpm 4`, `19/min` with Gemini) and overnight (`--cache-llm-reasoning xhigh`, `--precache-parallel 4`, zero switchboard swaps) for its tighter, more precise ~350-token write-ups. **Looped Qwen4-35B-A3B (`default_t3`)** on port 8001 (`6/min` at `low`, `18/min` at `off`, ~2.5× faster decode) remains the fastest high-throughput alternative, and **Flash-Next** on Splash (port 8002, ~5.5/min) stays available via `--cache-llm-url`. The defaults: **Muse Glimmer 1.5 online** (port 8000, `--llm-reasoning low`, `--llm-rpm 4`, `--llm-parallel 4`) and **Muse Glimmer 1.5 overnight** (port 8000, `--cache-llm-reasoning xhigh`, `--precache-parallel 4`).
+**Pick:** **Muse Glimmer 1.5 (`meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K`)** on Splash 1.9.0 is now the default both online (`--llm-reasoning low`, `--llm-rpm 8`, `23/min` with Gemini) and overnight (`--cache-llm-reasoning xhigh`, `--precache-parallel 4`, zero switchboard swaps): Splash 1.9.0 doubled its `low` watermark (`4` → **`8/min`**, even ahead of Looped Qwen4's `6/min` thanks to tighter ~350-token replies) and halved `xhigh` time (`187 s` → `100.6 s` solo). **Looped Qwen4-35B-A3B (`default_t3`)** on port 8001 (`6/min` at `low`, **`20/min`** at `off`, ~18–30 s solo at `xhigh`) remains the fastest high-throughput / overnight-speed alternative.
 
 **Small-model labelling.** About 1 reply in 30 from Qwen3.6-35B-A3B had all three paragraphs in order but no labels at all. The parser now assigns exactly three unlabelled paragraphs to overview, reverse DCF and stomach test, in that order.
 
@@ -500,9 +512,10 @@ Splash batches concurrent requests itself, up to `maximum_batch_width` streams (
 
 ```bash
 echo 'export LYNCH_SWITCHBOARD=http://<mini-tailscale-ip>' >> venv-portal/bin/activate
-python -m ui.server --lan        # Muse Glimmer 1.5 online (port 8000, --llm-reasoning low, --llm-rpm 4) & overnight (port 8000, xhigh, 4 at a time)
+python -m ui.server --lan        # Muse Glimmer 1.5 online (port 8000, Splash 1.9.0, --llm-reasoning low, --llm-rpm 8) & overnight (port 8000, xhigh, 4 at a time)
+python -m ui.server --lan --llm-reasoning off --llm-rpm 18                                                                                            # Muse Glimmer 1.5 (off, 18/min)
 python -m ui.server --lan --llm-url http://<mini-tailscale-ip>:8001 --llm-model mlx-community/Qwen4-35B-A3B-4bit --llm-reasoning low --llm-rpm 6     # Looped Qwen4-35B-A3B (low)
-python -m ui.server --lan --llm-url http://<mini-tailscale-ip>:8001 --llm-model mlx-community/Qwen4-35B-A3B-4bit --llm-reasoning off --llm-rpm 18    # Looped Qwen4-35B-A3B (off, 3× throughput)
+python -m ui.server --lan --llm-url http://<mini-tailscale-ip>:8001 --llm-model mlx-community/Qwen4-35B-A3B-4bit --llm-reasoning off --llm-rpm 20    # Looped Qwen4-35B-A3B (off, 20/min)
 python -m ui.server --lan --llm-url http://<mini-tailscale-ip>:8003 --llm-model unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M --llm-reasoning off --llm-rpm 20 # Inkling-2-Mini online
 python -m ui.server --lan --cache-llm-url http://<mini-tailscale-ip>:8002 --cache-llm-model ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:Q2_0 --cache-llm-reasoning off --precache-parallel 1 # Flash-Next overnight
 ```
@@ -519,7 +532,7 @@ Notes on running it:
 
 ### Overnight: Muse Glimmer 1.5 at `xhigh` writes the pre-cache
 
-The nightly pre-cache (`--precache`, right after midnight) writes its AI overviews through `--cache-llm-url` using `glimmer_1_5` (Meta Muse Glimmer 1.5 on `muse-inference`, switchboard port 8000 — the **same model** as online, with **zero model swaps**) at `--cache-llm-reasoning xhigh` and `--precache-parallel 4`.
+The nightly pre-cache (`--precache`, right after midnight) writes its AI overviews through `--cache-llm-url` using `meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K` (Splash 1.9.0, switchboard port 8000 — the **same model** as online, with **zero model swaps**, 921K RAM-resident `int8` KV) at `--cache-llm-reasoning xhigh` and `--precache-parallel 4`.
 - **4 at a time on Splash.** Up to 4 tickers are analysed and written concurrently (`ui.llm.CacheLLMClient`, `cache_workers = 4`, matching Splash's `maximum_batch_width = 4`): ~12 s/ticker wall time, **~10 min for 50** (~20 min for 100, measured below). Four concurrent `xhigh` streams use ~16–20K KV tokens out of Qwen4-35B-A3B's 164K RAM-resident KV pool (~12%).
 - **Primed once across parallel streams.** `LocalLLMClient._prime()` serializes cold priming with `_prime_lock`, so the first stream primes the system prompt once (~0.5 s) and all 4 parallel streams hit Splash's prefix cache (`cached_tokens: 288–320`) on the very first batch.
 - **Instant online re-prime (zero swap).** Once the run finishes, `LocalLLMClient.warm_up` re-primes the online `reasoning=low` system prompt in **~0.1 s** (no swap needed since port 8001 stayed loaded; if you point `--cache-llm-url` at a different port like `8002`, `warm_up` handles the ~12 s swap back automatically). The log says `🌅 Online model ready`, and `/api/health` has the result under `precache.online_warm` (and the overnight client's model + reasoning under `ai.cache_llm`).

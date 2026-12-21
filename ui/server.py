@@ -1124,9 +1124,9 @@ def parse_args(argv=None):
                    help="ask LM Studio to load the model with --llm-ctx before the first request")
     p.add_argument("--llm-rpm", type=int, default=s.llm_rpm, metavar="N",
                    help=f"low watermark: AI overviews a minute the local model is given (default {s.llm_rpm}: "
-                        "Muse Glimmer 1.5 on the M6 with --llm-reasoning low and --llm-parallel 4; 6 for Looped "
-                        "Qwen4-35B-A3B at low, 18 at off). Above it, Gemini; above --llm-rpm + --gemini-rpm, "
-                        "the Quick overview with a Retry AI button")
+                        "Muse Glimmer 1.5 on Splash 1.9.0 with --llm-reasoning low and --llm-parallel 4; 18 at off; "
+                        "6 for Looped Qwen4-35B-A3B at low, 20 at off). Above it, Gemini; above --llm-rpm + "
+                        "--gemini-rpm, the Quick overview with a Retry AI button")
     p.add_argument("--gemini-model", default=s.gemini_model,
                    help="Gemini model for overviews above the low watermark (default gemini-flash-lite-latest; "
                         "needs GEMINI_API_KEY)")

@@ -145,19 +145,19 @@ class Settings:
     llm_timeout: int = field(default_factory=lambda: _env_int("LYNCH_LLM_TIMEOUT", 600))
     # Thinking models: "off"/"none" sends reasoning_effort="none", "low".."xhigh" sends that effort level
     # (retried without it if the server rejects the field), "on" leaves the server default. Default "low":
-    # Muse Glimmer 1.5 requires low..xhigh (no none) and delivers tight, precise overviews (~350 answer tokens).
+    # Muse Glimmer 1.5 on Splash 1.9.0 delivers tight, precise overviews (~350 answer tokens) at 8/min.
     llm_reasoning: str = field(default_factory=lambda: os.environ.get("LYNCH_LLM_REASONING", "low").strip().lower())
-    # AI overviews streamed at once (one AI worker each). Splash, muse-inference and LM Studio batch parallel requests:
+    # AI overviews streamed at once (one AI worker each). Splash and LM Studio batch parallel requests:
     # more streams raise total tokens/s but slow each stream down (see "Local AI tuning" in ui/README.md). 4: the
     # switchboard admits 4 requests per model.
     llm_parallel: int = field(default_factory=lambda: _env_int("LYNCH_LLM_PARALLEL", 4))
     # Ask LM Studio to (JIT-)load the model with llm_ctx context before the first request.
     llm_autoload: bool = field(default_factory=lambda: _env_bool("LYNCH_LLM_AUTOLOAD"))
     # Inference queue (ui/inference_queue.py). Low watermark: AI overviews per minute the local model is given. 8 is
-    # Muse Glimmer 1.5 (glimmer_1_5) on the M6's muse-inference with --llm-reasoning low and --llm-parallel 4: a
-    # 1-minute burst of 4 all finished within 41.9 s (6/min crossed at 73.4 s; Looped Qwen4-35B-A3B is 6/min at low,
-    # 18/min at off; ui/README.md, "Benchmark: the M6 Mac mini"). Above it, overviews go to Gemini up to gemini_rpm
-    # (high watermark = llm_rpm + gemini_rpm); above that, the Quick overview.
+    # Muse Glimmer 1.5 (INT4-Q4_K) on the M6's Splash 1.9.0 with --llm-reasoning low and --llm-parallel 4: a
+    # 1-minute burst of 8 all finished within 56.2 s (6/min: 42.3 s, 10/min: 71.3 s; 18/min at off; Looped
+    # Qwen4-35B-A3B is 6/min at low, 20/min at off; ui/README.md, "Benchmark: the M6 Mac mini"). Above it, overviews
+    # go to Gemini up to gemini_rpm (high watermark = llm_rpm + gemini_rpm); above that, the Quick overview.
     llm_rpm: int = field(default_factory=lambda: _env_int("LYNCH_LLM_RPM", 8))
     # Gemini offload (ui/gemini.py): on when GEMINI_API_KEY is set. Free tier: 15 requests a minute per model
     # (Google's 429 names the quota); 975 a day leaves room for the daily scans' backup tier.
