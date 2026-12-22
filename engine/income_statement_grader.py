@@ -2,6 +2,7 @@ import time
 
 import yfinance as yf
 import pandas as pd
+from engine.statements import REVENUE, row
 
 # Waterfall items in order: (display label, yfinance field)
 WATERFALL = [
@@ -54,20 +55,21 @@ def _yahoo_growths(qinc):
     Yahoo lists a just-reported quarter with only EPS and share counts for days to
     weeks before it fills in the statement; those columns are skipped, not graded.
     """
-    if qinc is None or qinc.empty or 'Total Revenue' not in qinc.index:
+    revenue = row(qinc, *REVENUE)
+    if revenue is None:
         return None
-    full = [c for c in qinc.columns if pd.notna(qinc.loc['Total Revenue', c])]
+    full = [c for c in qinc.columns if pd.notna(revenue[c])]
     for latest in sorted(full, reverse=True):
         yoy_col = _year_ago(full, latest)
         if yoy_col is None:
             continue
         growths = {}
         for label, field in WATERFALL:
-            if field not in qinc.index:
+            values = revenue if label == 'Revenue' else row(qinc, field)
+            if values is None:
                 growths[label] = None
                 continue
-            curr = qinc.loc[field, latest]
-            prev = qinc.loc[field, yoy_col]
+            curr, prev = values[latest], values[yoy_col]
             if pd.isna(curr) or pd.isna(prev):
                 growths[label] = None
             else:
@@ -99,8 +101,7 @@ def _sec_facts(ticker_obj):
 
 def _sec_quarters(gaap, tag):
     """{quarter end: value} of a tag's single-quarter facts in 10-Q/10-K filings, the
-    latest filing winning per quarter (restatements). Keeps the sign, unlike
-    LynchPinEngine._parse_sec_quarterly: losses are graded too."""
+    latest filing winning per quarter (restatements). Losses are kept: they are graded too."""
     units = gaap.get(tag, {}).get('units', {})
     seen = {}
     for e in units.get('USD') or units.get('USD/shares') or []:
@@ -331,8 +332,8 @@ def grade_ticker(ticker_obj):
         graded = found[0] if found else None
         # always asked: a just-reported quarter used to show up as an EPS-only Yahoo column, gone with its EPS
         gaap = _sec_facts(ticker_obj)
-        yahoo_revenue = (qinc.loc['Total Revenue'].to_dict()
-                         if 'Total Revenue' in qinc.index else {})
+        revenue = row(qinc, *REVENUE)
+        yahoo_revenue = revenue.to_dict() if revenue is not None else {}
         sec = _sec_growths(gaap, graded, yahoo_revenue)
         if sec:
             found, source = sec, 'SEC'

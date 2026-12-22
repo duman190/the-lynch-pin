@@ -216,9 +216,10 @@
     return el("dl", { class: "mono-table" }, pairs.map(([k, v, cls, hint]) => [el("dt", { text: k, title: hint }), el("dd", { class: cls || null }, v)]));
   }
 
-  /** "Enriched" / "Not enriched" tag in front of the 5Y growth value. */
-  function growthTag(enriched) {
+  /** "Enriched" / "Not enriched" tag in front of the 5Y growth value; "Short-term" when no 5-year estimate was usable. */
+  function growthTag(enriched, standin) {
     if (typeof enriched !== "boolean") return null;
+    if (standin) return el("span", { class: "growth-tag tag-off", title: "No usable 5-year estimate: next 1-2 years' growth, capped" }, "Short-term");
     return el("span", { class: `growth-tag ${enriched ? "tag-on" : "tag-off"}` }, enriched ? "Enriched" : "Not enriched");
   }
 
@@ -273,7 +274,7 @@
           : bellSVG(st.Dev_SD)),
       statTable([
         ["PE", fx(st.PE)], ["Fwd PE", fx(st.FwdPE)], ["2Y Fwd PE", fx(st["2YFwd"])],
-        ["5Y Growth (fwd)", [growthTag(d.growth_enriched), " ", st.display["5YGrowth"]], null, GROWTH_HINT],
+        ["5Y Growth (fwd)", [growthTag(d.growth_enriched, d.growth_standin), " ", st.display["5YGrowth"]], null, GROWTH_HINT],
         ...(st.trend_years ? [[`${st.trend_years}Y Trend (trl)`, st.display.Trend, null, TREND_HINT]] : []),
         ["Dev (SD)", fx(st.Dev_SD, 2), st.Dev_SD < 0 ? "green" : "red"],
       ]),

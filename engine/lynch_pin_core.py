@@ -4,7 +4,7 @@ import os
 import threading
 import time
 import warnings
-from datetime import datetime
+from datetime import date
 
 import numpy as np
 import pandas as pd
@@ -102,8 +102,9 @@ def _is_real_yf_ticker(ticker):
         return False
 
 # Raise it with any change that moves PEG, deviation, growth or ROI for the same market data: scans keep it with
-# their picks, and numbers from two versions are never compared (social.scan_archive.since_line)
-MODEL_VERSION = 1
+# their picks, and numbers from two versions are never compared (social.scan_archive.since_line). 2 = Dec 2026:
+# fiscal Q4s in the SEC sums, short-term growth held, scenarios that never rise with the price
+MODEL_VERSION = 2
 
 # XBRL tags/units for quarterly series extraction (in priority order)
 _SEC_EPS_TAGS = ['EarningsPerShareDiluted']
@@ -111,6 +112,15 @@ _SEC_EPS_UNITS = ['USD/shares', 'EUR/shares', 'GBP/shares', 'JPY/shares']
 _SEC_REV_TAGS = ['RevenueFromContractWithCustomerExcludingAssessedTax', 'Revenues',
                  'SalesRevenueNet', 'RevenueFromContractWithCustomerIncludingAssessedTax']
 _SEC_REV_UNITS = ['USD']
+
+
+def _ttm_windows(quarters):
+    """Trailing-12-month sums of a quarterly series (by quarter end), for 4 consecutive quarters only: with one
+    missing, 4 rows span 15 months and the sum is not a year's (every window of a series without fiscal Q4s)."""
+    q = quarters.dropna().sort_index()
+    ttm = q.rolling(4).sum()
+    ends = q.index.to_series()
+    return ttm[(ends - ends.shift(3)).dt.days.between(240, 300)]
 
 
 def _growth_decay(growth_pct):
@@ -244,24 +254,26 @@ def _scenario_pegs(growth_pct, mean_peg, curr_peg, std_peg):
 
     Above its historical mean: the market is already paying more than the
     stock's own history — either a re-rating or a broken history (e.g. a
-    cyclical whose trough EPS collapsed the reconstructed mean, MU). Here
-    the scenarios anchor on today's multiple *holding* rather than on mean
-    reversion: bull = today's PEG (growth-regime cap still applies), base =
-    half an SD below it, bear = a full SD below it. Proportional floors keep
-    the ordering bull > base > bear > 0 when the SD is large.
+    cyclical whose trough EPS collapsed the reconstructed mean, MU). Neither
+    full mean reversion nor today's multiple is a fair base, so the premium
+    over the mean fades: bull keeps all of it (today's PEG holds), base half,
+    bear a quarter, each still capped for the growth regime. At the mean the
+    three equal the ones above.
+
+    No scenario's return rises with the PEG, so a dearer stock never projects
+    a higher one than a cheaper one with the same growth and history. (Base
+    used to be today's PEG less half an SD: at 12% growth and a 1.5 ± 0.4
+    history, the base ROI was 8.9% at a 1.51 PEG and 10.0% at 2.30.)
 
     Returns ``(bull_peg, base_peg, bear_peg)``.
     """
+    at_mean = _terminal_peg(growth_pct, mean_peg)
+    low = max(at_mean - 0.5 * std_peg, 0.5 * at_mean)
     if curr_peg > mean_peg:
-        anchor = _terminal_peg(growth_pct, curr_peg)
-        bull = anchor
-        base = max(anchor - 0.5 * std_peg, 0.5 * anchor)
-        bear = max(anchor - 1.0 * std_peg, 0.25 * anchor)
-        return bull, base, bear
-    terminal_peg = _terminal_peg(growth_pct, mean_peg)
-    bull = terminal_peg + 0.5 * std_peg
-    bear = min(curr_peg, max(terminal_peg - 0.5 * std_peg, 0.5 * terminal_peg))
-    return bull, terminal_peg, bear
+        base = _terminal_peg(growth_pct, mean_peg + 0.5 * (curr_peg - mean_peg))
+        bull = max(_terminal_peg(growth_pct, curr_peg), base + 0.5 * std_peg)
+        return bull, base, low + 0.5 * (base - at_mean)
+    return at_mean + 0.5 * std_peg, at_mean, min(curr_peg, low)
 
 
 # Floor (in %) for the blended growth denominator in historical PEG
@@ -554,83 +566,96 @@ class LynchPinEngine:
                     pass
 
     @staticmethod
-    def _parse_sec_quarterly(facts_gaap, tags, unit_keys):
-        """Extracts a single-quarter series from SEC XBRL us-gaap facts.
-        Tries tags in priority order; keeps only 10-Q/10-K entries covering
-        <120 days (true quarters, not annuals); for each period end date
-        keeps the most recently filed value (restatements win).
-        Returns a positive-valued Series indexed by end date string."""
-        for tag in tags:
-            if tag not in facts_gaap:
+    def _sec_tag_quarters(tag_facts, unit_keys, splits=None):
+        """One XBRL tag's single-quarter values from 10-Q/10-K filings, signed, by quarter end. The latest
+        filing wins per period (restatements).
+
+        A 10-K reports the fiscal Q4 only inside its year, so each missing Q4 is the year less the 9 months to
+        Q3. ``splits`` (per-share tags): each value is divided by the splits since it was filed, which puts a
+        year and its 9 months on one share count even when only one of them was restated."""
+        units = tag_facts.get('units') or {}
+        entries = next((units[u] for u in unit_keys if u in units), None)
+        if entries is None:
+            entries = next(iter(units.values()), [])
+
+        # Smaller ratios are spin-offs that Yahoo lists as splits: per-share results are not restated for them
+        real = [(d, r) for d, r in splits.items() if r >= 1.5 or r <= 1 / 1.5] if splits is not None else []
+        factors = {}  # filing date -> product of the splits after it
+
+        def adjusted(val, filed):
+            if filed not in factors:
+                f = 1.0
+                for d, r in real:
+                    if d > pd.Timestamp(filed):
+                        f *= r
+                factors[filed] = f
+            return val / factors[filed]
+
+        quarters, years, nine = {}, {}, {}  # period -> (value, filed)
+        for e in entries:
+            if e.get('form') not in ('10-Q', '10-K') or not e.get('start') or not e.get('filed') \
+                    or e.get('val') is None:
                 continue
-            units = facts_gaap[tag]['units']
-            entries = None
-            for uk in unit_keys:
-                if uk in units:
-                    entries = units[uk]
-                    break
-            if entries is None:
-                entries = list(units.values())[0] if units else []
+            start, end = date.fromisoformat(e['start']), date.fromisoformat(e['end'])
+            days = (end - start).days
+            if 80 <= days < 120:
+                box, key = quarters, end
+            elif 340 <= days <= 380:
+                box, key = years, (start, end)
+            elif 250 <= days <= 290:
+                box, key = nine, (start, end)
+            else:
+                continue
+            if key not in box or e['filed'] > box[key][1]:
+                box[key] = (e['val'], e['filed'])
 
-            seen = {}  # date -> (val, filed_date)
-            for e in entries:
-                if e.get('form') in ('10-Q', '10-K') and e.get('start') and e.get('filed'):
-                    days = (datetime.strptime(e['end'], '%Y-%m-%d') -
-                            datetime.strptime(e['start'], '%Y-%m-%d')).days
-                    if days < 120:
-                        d = e['end']
-                        filed = e['filed']
-                        if d not in seen or filed > seen[d][1]:
-                            seen[d] = (e['val'], filed)
+        out = {end: adjusted(*v) for end, v in quarters.items()}
+        for (start, end), v in years.items():
+            if end in out:
+                continue
+            ytd = next((n for (s, e), n in nine.items() if s == start and 60 <= (end - e).days <= 120), None)
+            if ytd is not None:
+                out[end] = adjusted(*v) - adjusted(*ytd)
+        s = pd.Series(out, dtype=float)
+        s.index = pd.to_datetime(s.index)
+        return s.sort_index()
 
-            if seen:
-                s = pd.Series({d: v for d, (v, _) in seen.items()}).sort_index()
-                s = s[s > 0]
-                if len(s):
-                    return s
-        return pd.Series(dtype=float)
+    @classmethod
+    def _parse_sec_quarterly(cls, facts_gaap, tags, unit_keys, splits=None):
+        """Single-quarter series from SEC XBRL us-gaap facts (``_sec_tag_quarters``), signed, by quarter end.
+
+        The tag that runs to the latest quarter is used, the first of ``tags`` on a tie: a company that changed
+        tags leaves the old one behind, years out of date (NVDA's contract revenue ends in January 2020). Older
+        quarters it lacks come from the other tags, where those agree with it on the quarters both report."""
+        found = [q for q in (cls._sec_tag_quarters(facts_gaap[t], unit_keys, splits)
+                             for t in tags if t in facts_gaap) if len(q)]
+        if not found:
+            return pd.Series(dtype=float, index=pd.DatetimeIndex([]))
+        main = max(found, key=lambda q: q.index[-1])
+        out = main
+        for q in found:
+            both = out.index.intersection(q.index)
+            if q is not main and len(both) and ((q[both] - out[both]).abs() / out[both].abs()).median() <= 0.02:
+                out = pd.concat([out, q[~q.index.isin(out.index)]]).sort_index()
+        return out
+
+    @staticmethod
+    def _sec_ttm(quarters):
+        """Positive trailing-12-month sums of a quarterly series, or None under 4 of them."""
+        ttm = _ttm_windows(quarters)
+        ttm = ttm[ttm > 0]
+        return ttm if len(ttm) >= 4 else None
 
     def _build_ttm_eps_from_sec(self):
-        """Builds dense TTM EPS series from SEC EDGAR quarterly data.
-        Uses most recently filed value per period, then detects and fixes
-        unrestated split discontinuities."""
+        """Dense split-adjusted TTM diluted EPS series from SEC EDGAR filings, or None."""
         cik = self._get_cik(self.symbol)
         if not cik:
             return None
-
         facts = self._get_companyfacts(cik)
         if not facts:
             return None
-        qeps = self._parse_sec_quarterly(facts['facts']['us-gaap'],
-                                         _SEC_EPS_TAGS, _SEC_EPS_UNITS)
-        if len(qeps) < 4:
-            return None
-
-        qeps.index = pd.to_datetime(qeps.index)
-
-        # Fix split discontinuities: if consecutive quarters jump by ~split ratio,
-        # divide the larger side to normalize
-        try:
-            splits = self._get_splits()
-            if not splits.empty:
-                for split_date, ratio in splits.items():
-                    if ratio < 1.5:
-                        continue
-                    pre = qeps[qeps.index < split_date]
-                    post = qeps[qeps.index >= split_date]
-                    if len(pre) == 0 or len(post) == 0:
-                        continue
-                    # Check if pre-split values are ~ratio times larger than post
-                    pre_med = pre.tail(4).median()
-                    post_med = post.head(4).median()
-                    if post_med > 0 and pre_med / post_med > ratio * 0.4:
-                        qeps.loc[qeps.index < split_date] /= ratio
-        except Exception:
-            pass
-
-        ttm = qeps.rolling(4).sum().dropna()
-        ttm = ttm[ttm > 0]
-        return ttm if len(ttm) >= 4 else None
+        return self._sec_ttm(self._parse_sec_quarterly(facts['facts']['us-gaap'], _SEC_EPS_TAGS, _SEC_EPS_UNITS,
+                                                       splits=self._get_splits()))
 
     def _build_ttm_revenue_from_sec(self):
         """Builds TTM revenue series from SEC EDGAR quarterly data.
@@ -639,17 +664,8 @@ class LynchPinEngine:
         cik = self._get_cik(self.symbol)
         if not cik:
             return None
-
         facts = self._get_companyfacts(cik)
-        qrev = self._parse_sec_quarterly(facts['facts']['us-gaap'],
-                                         _SEC_REV_TAGS, _SEC_REV_UNITS)
-        if len(qrev) < 4:
-            return None
-
-        qrev.index = pd.to_datetime(qrev.index)
-        ttm = qrev.rolling(4).sum().dropna()
-        ttm = ttm[ttm > 0]
-        return ttm if len(ttm) >= 4 else None
+        return self._sec_ttm(self._parse_sec_quarterly(facts['facts']['us-gaap'], _SEC_REV_TAGS, _SEC_REV_UNITS))
 
     def _build_ttm_eps_from_yfinance(self):
         """Builds TTM EPS from yfinance annual + quarterly income statements."""
@@ -666,7 +682,7 @@ class LynchPinEngine:
         if qinc is not None and 'Diluted EPS' in qinc.index:
             qeps = qinc.loc['Diluted EPS'].sort_index().dropna()
             if len(qeps) >= 4:
-                for dt, val in qeps.rolling(4).sum().dropna().items():
+                for dt, val in _ttm_windows(qeps).items():
                     if dt not in eps_points:  # don't overwrite annual
                         eps_points[dt] = val
 

@@ -89,12 +89,12 @@ consensus EPS growth after a rebound year (this year's growth above 1.5x the 5-y
 - Hist. mean PEG / SD / Dev (SD): today's PEG against the stock's own reconstructed 5-year forward-PEG \
 history. Negative = cheaper than usual. Cyclicals coming off trough earnings can have a distorted history.
 - ROI scenarios: annualised 5-year return from EPS growth (from 20% growth it fades over the 5 years to the \
-decayed terminal growth) and a terminal multiple. The Base case is mean reversion toward the historical PEG, or today's multiple holding when \
-the stock already trades above its mean.
+decayed terminal growth) and a terminal multiple. The Base case is mean reversion toward the historical PEG; when the stock \
+already trades above its mean, half of that premium stays.
 - Income grade (A++ to D): year-over-year change of each income statement line relative to revenue. Net \
 income and EPS are GAAP, so non-operating gains or losses flow into them and into the grade.
-- Credit rating (AAA to D): synthetic, Damodaran's interest coverage method (TTM operating income / interest), \
-notched for leverage and liquidity. Cash means cash and cash equivalents on the latest balance sheet; \
+- Credit rating (AAA to D): synthetic, Damodaran's interest coverage method (TTM operating income / interest; \
+5% of net debt when no interest is reported), notched for leverage and liquidity. Cash means cash and cash equivalents on the latest balance sheet; \
 marketable securities and long-term investments are excluded, so Cash / debt and net debt are conservative.
 - Technicals: BULLISH = price > EMA50 > SMA200; NEUTRAL = above SMA200 only; BEARISH = below SMA200; \
 ACCUMULATION = not bearish, near support or oversold, with volatility compressing.
@@ -170,7 +170,9 @@ def data_block(data):
     add("VALUATION")
     if st:
         growth = st.get("display", {}).get("5YGrowth") or _f(st.get("growth_pct"), 1, "%")
-        enriched = "enriched: Yahoo + FMP analyst estimates" if data.get("growth_enriched") else "Yahoo consensus only"
+        enriched = ("enriched: Yahoo + FMP analyst estimates" if data.get("growth_enriched")
+                    else "no usable 5-year estimate: from 1-2 year consensus, capped" if data.get("growth_standin")
+                    else "Yahoo consensus only")
         price = data.get("price")
         implied = lambda pe: price / pe if _num(price) and _num(pe) and pe > 0 else None  # noqa: E731
         t_eps, f_eps = implied(st.get("PE")), implied(st.get("FwdPE"))

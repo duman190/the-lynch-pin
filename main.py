@@ -8,6 +8,7 @@ import sys
 import time
 from datetime import date
 from engine import scan_health
+from engine.growth_estimator import is_stand_in
 from engine.lynch_pin_core import LynchPinEngine, MODEL_VERSION
 from engine.income_statement_grader import print_grader_table, grade_ticker
 from engine.balance_sheet_grader import print_grader_table as print_bs_table, grade_ticker as grade_bs_ticker
@@ -295,6 +296,10 @@ def main():
                   f"{r['2YFwd']:>7.1f} | {r['5YGrowth']:>8} | {r['PEG']:>6.2f} | "
                   f"{r['Mean']:>6.2f} | {r['Dev_SD']:>7.2f} | {r['Bull']:>8} | "
                   f"{r['Base']:>8} | {r['Bear']:>8}")
+        syms = [t.replace('*', '') for t in frame['Ticker']]
+        stand_in = [s for s in syms if s in engines and is_stand_in(getattr(engines[s], '_growth_sources', None))]
+        if stand_in:
+            print(f"  ≈ No usable 5Y growth estimate, short-term figures used: {', '.join(stand_in)}")
 
     _print_table(df)
 

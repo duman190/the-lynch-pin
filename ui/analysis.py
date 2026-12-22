@@ -17,6 +17,7 @@ import traceback
 
 import matplotlib
 
+from engine.growth_estimator import is_stand_in
 from ui import fastchart, yahoo
 from ui.formats import _extract_price, _num, format_credit, format_income, format_stats, format_technicals
 from ui.quick import profile_from_info, quick_overview
@@ -178,7 +179,9 @@ class TickerAnalyzer:
                 prefetch(extra_tasks=_extra_prefetch_tasks(engine.ticker, info, include_grades=True))
             row = engine.get_ticker_stats(enrich=self.settings.enrich_enabled)
             # Enriched = the FMP analyst estimate actually made it into the 5Y growth blend
-            data["growth_enriched"] = "fmp" in (getattr(engine, "_growth_sources", None) or [])
+            sources = getattr(engine, "_growth_sources", None) or []
+            data["growth_enriched"] = "fmp" in sources
+            data["growth_standin"] = is_stand_in(sources)  # no usable 5-year estimate: short-term figures
             if not row:
                 data["status"], data["reason"] = "nodata", "no GARP data (no usable growth estimate or EPS base)"
                 return "skipped"

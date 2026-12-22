@@ -367,7 +367,16 @@ def test_growth_enrichment_flag(settings, monkeypatch):
             return row
 
     r = TickerAnalyzer(settings, backends=fakes.backends(engine=NoFMP)).run("MSFT")
-    assert r["growth_enriched"] is False
+    assert (r["growth_enriched"], r["growth_standin"]) == (False, False)
+
+    class ShortTerm(fakes.FakeEngine):
+        def get_ticker_stats(self, enrich=False):
+            row = super().get_ticker_stats(enrich)
+            self._growth_sources = ["fallback_2y", "fy1_cap"]  # no usable 5-year estimate
+            return row
+
+    r = TickerAnalyzer(settings, backends=fakes.backends(engine=ShortTerm)).run("MSFT")
+    assert (r["growth_enriched"], r["growth_standin"]) == (False, True)
 
 
 def test_edge_backtest_is_off_by_default(tmp_path, monkeypatch):

@@ -72,6 +72,11 @@ class TestIncomeStatementGrader(unittest.TestCase):
         self.assertAlmostEqual(growths['OpIncome'], 0.50)
         self.assertIsNone(_yahoo_growths(self._qinc().iloc[:, :5]))  # no full quarter has a year-ago comparative
 
+    def test_yahoo_growths_under_the_new_revenue_name(self):
+        from engine.income_statement_grader import _yahoo_growths
+        renamed = self._qinc().rename(index={'Total Revenue': 'Operating Revenue'})
+        self.assertEqual(_yahoo_growths(renamed), _yahoo_growths(self._qinc()))
+
     def test_sec_quarters_keeps_losses_drops_ytd(self):
         from engine.income_statement_grader import _sec_quarters
         q = _sec_quarters(self._gaap(), 'NetIncomeLoss')
@@ -164,6 +169,52 @@ class TestBalanceSheetGrader(unittest.TestCase):
         self.assertLess(_notch_adjust(15, net_debt_ebitda=5.0, cash_debt_ratio=0.05, debt_fcf_pct=90), 15)
         self.assertEqual(_notch_adjust(20, net_debt_ebitda=-1.0, cash_debt_ratio=2.0, debt_fcf_pct=5), 20)
         self.assertEqual(_notch_adjust(0, net_debt_ebitda=6.0, cash_debt_ratio=0.01, debt_fcf_pct=100), 0)
+        # Interest / free cash flow: over 80% costs two notches, over 50% one, no free cash flow at all two
+        fcf = lambda pct: _notch_adjust(15, net_debt_ebitda=None, cash_debt_ratio=None, debt_fcf_pct=pct)
+        self.assertEqual([fcf(p) for p in (10, 30, 60, 95, float('inf'))], [16, 15, 14, 13, 13])
+
+    _Q = pd.to_datetime(['2026-09-30', '2026-06-30', '2026-03-31', '2025-12-31'])
+
+    def _grade(self, op=(100,) * 4, interest=None, debt=None, fcf=(80,) * 4, cash=100.0, stub=False):
+        from engine.balance_sheet_grader import grade_ticker
+        nan = float('nan')
+        inc = {'Operating Income': op, 'Normalized EBITDA': (125,) * 4}
+        if interest:
+            inc['Interest Expense'] = interest
+        bs = {'Total Assets': (5000.0,) * 4, 'Cash And Cash Equivalents': (cash,) * 4}
+        if debt is not None:
+            bs['Total Debt'] = (debt,) * 4
+        frame = lambda rows: pd.DataFrame(rows, index=self._Q, dtype=float).T
+        bs = frame(bs)
+        if stub:   # a just-reported quarter: listed with nothing but its share count
+            bs.insert(0, pd.Timestamp('2026-12-31'), nan)
+        return grade_ticker(MagicMock(quarterly_income_stmt=frame(inc), quarterly_balance_sheet=bs,
+                                      quarterly_cashflow=frame({'Free Cash Flow': fcf})))
+
+    def test_credit_missing_interest_is_not_no_debt(self):
+        g = self._grade(debt=4100.0)     # 5% of 4000 net debt = 200 a year against 400 of operating income: 2x
+        self.assertEqual((g['interest'], dict(g['metrics'])['IntCov']), ('estimated', None))
+        self.assertNotIn(g['rating'], ('AAA', 'AA', 'A+', 'A'))
+        self.assertEqual(self._grade(debt=4100.0, stub=True)['rating'], g['rating'])
+        for debt in (None, 50.0):        # no debt, or less than the cash
+            none = self._grade(debt=debt)
+            self.assertEqual((none['rating'], none['interest']), ('AAA', 'none'))
+        self.assertIsNone(self._grade(op=(-10,) * 4, debt=4100.0))   # losses and no interest figure: not rated
+
+    def test_credit_matches_quarters_and_reads_the_new_ebitda_row(self):
+        nan = float('nan')
+        g = self._grade(interest=(20, 20, nan, nan), debt=1100.0)  # 2 of 4 quarters listed: 5x, not 400 / 40 = 10x
+        m = dict(g['metrics'])
+        self.assertAlmostEqual(m['IntCov'], 5.0)
+        self.assertAlmostEqual(m['ND/EBITDA'], 2.0)
+        self.assertAlmostEqual(m['Svc/FCF%'], 25.0)
+
+    def test_credit_no_free_cash_flow_costs_notches(self):
+        from engine.balance_sheet_grader import _SCORE_TO_RATING
+        rank = {r: n for n, r in _SCORE_TO_RATING.items()}
+        good, burning = (self._grade(interest=(30,) * 4, debt=1100.0, fcf=(f,) * 4) for f in (80, -80))
+        self.assertLess(rank[burning['rating']], rank[good['rating']])
+        self.assertIsNone(dict(burning['metrics'])['Svc/FCF%'])
 
 
 # ─── engine/ai_research.py ───
@@ -227,13 +278,13 @@ class TestAIResearch(unittest.TestCase):
                'Mean': 3.0, 'Dev_SD': -1.0, 'Bull': '25.0%', 'Base': '18.0%', 'Bear': '10.0%'}
         self.assertIn('terminal PEG 1.67', LynchPinResearcher.build_prompt([row]))
         self.assertIn('terminal PEG 1.00', LynchPinResearcher.build_prompt([dict(row, PEG=0.8, Mean=1.0)]))
-        # Above-mean scenario (MU-like): base PEG anchors on current - 0.5 SD, not the 0.09 mean
+        # Above-mean scenario (MU-like): base PEG keeps half the premium over the 0.09 mean
         mu = [{'Ticker': 'MU*', 'PE': 22.0, 'FwdPE': 6.2, '2YFwd': 4.9, '5YGrowth': '28.7%', 'PEG': 0.22,
                'Mean': 0.09, 'Dev_SD': 2.24, 'Bull': '24.9%', 'Base': '21.4%', 'Bear': '17.5%'}]
         p_mu = LynchPinResearcher.build_prompt(mu)
-        self.assertIn('terminal PEG 0.19', p_mu)
+        self.assertIn('terminal PEG 0.15', p_mu)
         self.assertNotIn('terminal PEG 0.09', p_mu)
-        self.assertIn('= 5x implied PE', p_mu)
+        self.assertIn('= 4x implied PE', p_mu)
 
     def test_build_prompt_dividend_and_faded_growth(self):
         from engine.ai_research import LynchPinResearcher
@@ -1578,6 +1629,32 @@ class TestGrowthEstimator(unittest.TestCase):
         self.assertEqual(sources, ['fallback_2y', 'fy1_cap'])
 
 
+    def test_stand_in_growth_is_held_to_what_can_last(self):
+        from engine.growth_estimator import estimate_growth, is_stand_in
+        t = MagicMock(income_stmt=pd.DataFrame(), balance_sheet=pd.DataFrame())
+        t.earnings_estimate = self._ee(0.662, 0.280)    # TXN, Dec 2026: Yahoo's PEG of 50.64 implies 0.5%/yr
+        t.revenue_estimate = self._ee(0.268, 0.177)
+        info = {'pegRatio': 50.64, 'forwardPE': 25.4}
+        g, sources = estimate_growth('TXN', info, t, 25.4, enrich=False)
+        self.assertAlmostEqual(g, 17.7)                 # next year's revenue growth, not the 28% EPS rebound
+        self.assertEqual(sources, ['fallback_2y', 'fy1_cap'])
+        self.assertTrue(is_stand_in(sources))
+        self.assertFalse(is_stand_in(['yahoo_peg', 'fy1_cap']) or is_stand_in(None))
+        t.revenue_estimate = self._ee(0.10, -0.02)      # flat sales hold it to 10%, no lower
+        self.assertAlmostEqual(estimate_growth('X', info, t, 25.4, enrich=False)[0], 10.0)
+        t.earnings_estimate = self._ee(0.60, 0.043)     # DLB-like: a lower next-year cap still wins
+        self.assertAlmostEqual(estimate_growth('X', info, t, 25.4, enrich=False)[0], 4.3)
+        t.earnings_estimate = self._ee(0.06, 0.08)      # ABT-like: a steady rate is no rebound, taken as it is
+        self.assertAlmostEqual(estimate_growth('X', info, t, 25.4, enrich=False)[0], 7.0, places=1)
+
+    def test_fundamental_cap_under_yahoos_new_revenue_name(self):
+        from engine.growth_estimator import _fundamental_cap
+        t = self._statements([100, 120, 144], [10, 13, 17], [1000, 1000], ['2022-01-01', '2024-01-01'])
+        before = _fundamental_cap(t)
+        t.income_stmt = t.income_stmt.rename(index={'Total Revenue': 'Operating Revenue'})
+        self.assertAlmostEqual(_fundamental_cap(t), before)
+
+
 # ─── engine/lynch_pin_core.py ───
 
 class TestLynchPinCore(unittest.TestCase):
@@ -1635,25 +1712,38 @@ class TestLynchPinCore(unittest.TestCase):
 
     def test_scenario_pegs_above_mean(self):
         from engine.lynch_pin_core import _scenario_pegs, _terminal_peg
-        # MU-like: anchors on current PEG, steps down by 0.5 / 1.0 SD
+        # MU-like: the premium over the mean fades. Bull keeps it all (or half an SD over base), base half
         std = abs(0.22 - 0.09) / 2.24
         bull, base, bear = _scenario_pegs(28.7, 0.09, 0.22, std)
         self.assertAlmostEqual(bull, 0.22)
-        self.assertAlmostEqual(base, 0.22 - 0.5 * std)
-        self.assertAlmostEqual(bear, 0.22 - 1.0 * std)
-        self.assertTrue(bull > base > bear > 0)
-        # VRNS-like (mature PE cap on bull) & PLTR-like (high-growth cap on bull)
+        self.assertAlmostEqual(base, 0.155)
+        self.assertAlmostEqual(bear, (0.09 - 0.5 * std) + 0.25 * 0.13)
+        # VRNS-like (mature PE cap) & PLTR-like (high-growth cap)
         bull, base, bear = _scenario_pegs(15.5, 7.0, 7.38, 1.48)
-        self.assertAlmostEqual(bull, 28.0 / 15.5)
+        self.assertAlmostEqual(base, 28.0 / 15.5)
         self.assertTrue(bull > base > bear > 0)
         bull, base, bear = _scenario_pegs(44.7, 1.46, 1.61, 0.44)
-        self.assertAlmostEqual(bull, _terminal_peg(44.7, 1.61))
-        self.assertAlmostEqual(bull, 1.5 - 0.5 * (44.7 / 30 - 1))
+        self.assertAlmostEqual(base, _terminal_peg(44.7, 1.61))
         self.assertTrue(bull > base > bear > 0)
-        # Huge SD proportional floors (50% base, 25% bear)
-        _, base, bear = _scenario_pegs(15, 1.0, 1.2, 5.0)
-        self.assertAlmostEqual(base, 0.6)
-        self.assertAlmostEqual(bear, 0.3)
+        # Huge SD: bear stays above 0
+        bull, base, bear = _scenario_pegs(15, 1.0, 1.2, 5.0)
+        self.assertAlmostEqual(base, 1.1)
+        self.assertAlmostEqual(bear, 0.55)
+
+    def test_scenario_return_never_rises_with_the_price(self):
+        from engine.lynch_pin_core import _scenario_pegs
+        for growth in (5.0, 12.0, 15.0, 19.9, 25.0, 45.0, 80.0):
+            for mean, std in ((1.5, 0.4), (0.09, 0.06), (0.4, 0.5), (3.0, 1.0)):
+                last = None
+                for peg in np.arange(0.02, 3 * mean + 1, 0.005):
+                    pegs = _scenario_pegs(growth, mean, peg, std)
+                    self.assertTrue(pegs[0] >= pegs[1] >= pegs[2] > 0, (growth, mean, std, peg, pegs))
+                    multiples = [p / peg for p in pegs]  # exit PEG / today's PEG: what the return moves with
+                    if last:
+                        for now, before in zip(multiples, last):
+                            self.assertLessEqual(now, before + 1e-9, (growth, mean, std, peg))
+                            self.assertLess(before - now, before * 0.3 + 1e-9)  # and no jump at the mean
+                    last = multiples
 
     def test_dividend_yield(self):
         from engine.lynch_pin_core import _dividend_yield
@@ -1864,7 +1954,7 @@ class TestHistoricalPegReconstruction(unittest.TestCase):
                 {'form': '10-Q', 'start': '2023-04-01', 'end': '2023-06-30', 'filed': '2023-07-25', 'val': 95.0},
             ]}}}
         s = LynchPinEngine._parse_sec_quarterly(facts, ['Revenues'], ['USD'])
-        self.assertEqual(len(s), 2)
+        self.assertEqual(len(s), 2)  # the year has no 9 months to take off: no Q4
         self.assertAlmostEqual(s['2023-09-30'], 105.0)
         self.assertAlmostEqual(s['2023-06-30'], 95.0)
         # Tag priority and missing tags
@@ -1877,6 +1967,55 @@ class TestHistoricalPegReconstruction(unittest.TestCase):
         self.assertAlmostEqual(LynchPinEngine._parse_sec_quarterly(
             prio, ['RevenueFromContractWithCustomerExcludingAssessedTax', 'Revenues'], ['USD'])['2023-09-30'], 100.0)
         self.assertEqual(len(LynchPinEngine._parse_sec_quarterly({}, ['Revenues'], ['USD'])), 0)
+
+    @staticmethod
+    def _fact(start, end, val, filed, form='10-Q'):
+        return {'form': form, 'start': start, 'end': end, 'filed': filed, 'val': val}
+
+    def _year(self, y, q, scale=1.0, filed_year=None):
+        """A calendar fiscal year as filed: three 10-Q quarters, the 9 months, the 10-K year (no Q4 of its own)."""
+        fy, f = filed_year or y, self._fact
+        return [f(f'{y}-01-01', f'{y}-03-31', q[0] * scale, f'{y}-04-25'),
+                f(f'{y}-04-01', f'{y}-06-30', q[1] * scale, f'{y}-07-25'),
+                f(f'{y}-07-01', f'{y}-09-30', q[2] * scale, f'{y}-10-25'),
+                f(f'{y}-01-01', f'{y}-09-30', sum(q[:3]) * scale, f'{y}-10-25'),
+                f(f'{y}-01-01', f'{y}-12-31', sum(q), f'{fy + 1}-02-01', '10-K')]
+
+    def test_sec_fiscal_q4_and_12_month_windows(self):
+        from engine.lynch_pin_core import LynchPinEngine, _ttm_windows
+        entries = self._year(2022, [10, 11, 12, 20]) + self._year(2023, [13, 14, -5, 25])
+        q = LynchPinEngine._parse_sec_quarterly({'Revenues': {'units': {'USD': entries}}}, ['Revenues'], ['USD'])
+        self.assertAlmostEqual(q['2022-12-31'], 20.0)       # year - 9 months
+        self.assertAlmostEqual(q['2023-09-30'], -5.0)       # a loss stays in the sum
+        ttm = LynchPinEngine._sec_ttm(q)
+        self.assertEqual(list(ttm.index.strftime('%Y-%m-%d')),
+                         ['2022-12-31', '2023-03-31', '2023-06-30', '2023-09-30', '2023-12-31'])
+        self.assertAlmostEqual(ttm['2022-12-31'], 53.0)
+        self.assertAlmostEqual(ttm['2023-12-31'], 47.0)
+        # A missing quarter leaves no 12-month sum over it
+        gap = q.drop(pd.Timestamp('2023-03-31'))
+        self.assertEqual(list(_ttm_windows(gap).index), [pd.Timestamp('2022-12-31')])
+        self.assertIsNone(LynchPinEngine._sec_ttm(gap))
+
+    def test_sec_eps_split_between_the_10q_and_the_10k(self):
+        from engine.lynch_pin_core import LynchPinEngine
+        # 10:1 split in December 2023: the 10-Qs are on the old share count, the 10-K on the new one
+        entries = self._year(2023, [0.10, 0.11, 0.12, 0.17], scale=10)
+        splits = pd.Series({pd.Timestamp('2023-12-10'): 10.0, pd.Timestamp('2024-03-01'): 1.25})  # 1.25: a spin-off
+        q = LynchPinEngine._sec_tag_quarters({'units': {'USD/shares': entries}}, ['USD/shares'], splits)
+        self.assertEqual([round(v, 4) for v in q], [0.10, 0.11, 0.12, 0.17])
+
+    def test_sec_revenue_uses_the_tag_that_is_still_filed(self):
+        from engine.lynch_pin_core import LynchPinEngine
+        parse = lambda **tags: LynchPinEngine._parse_sec_quarterly(
+            {t: {'units': {'USD': e}} for t, e in tags.items()}, ['Contract', 'Total'], ['USD'])
+        y22, y23, y24 = (self._year(y, [10, 11, 12, 20]) for y in (2022, 2023, 2024))
+        # NVDA-like: the first tag stopped; its older quarters are kept where both tags agree
+        q = parse(Contract=y22 + y23, Total=y23 + y24)
+        self.assertEqual((str(q.index[0].date()), str(q.index[-1].date()), len(q)), ('2022-03-31', '2024-12-31', 12))
+        # The old tag measured something else: not mixed in
+        q = parse(Contract=y22 + self._year(2023, [5, 5, 5, 5]), Total=y23 + y24)
+        self.assertEqual((str(q.index[0].date()), len(q)), ('2023-03-31', 8))
 
     def _make_engine(self, fwd_eps=5.0, revenue=None):
         """Engine with constant price=100, TTM EPS=4, optional TTM revenue."""

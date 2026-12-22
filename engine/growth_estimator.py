@@ -11,6 +11,7 @@ import os
 import time
 import pandas as pd
 from engine.http_session import browser_session
+from engine.statements import REVENUE, row
 
 _SESSION = browser_session(timeout=15, verify=True)
 
@@ -135,10 +136,11 @@ def _fundamental_cap(ticker_obj):
     try:
         inc = ticker_obj.income_stmt
         bs = ticker_obj.balance_sheet
-        if inc is None or 'Total Revenue' not in inc.index:
+        rev = row(inc, *REVENUE)
+        if rev is None:
             return None
 
-        rev = inc.loc['Total Revenue'].dropna().sort_index()
+        rev = rev.dropna().sort_index()
         if len(rev) < 3:
             return None
 
@@ -197,6 +199,26 @@ def _fallback_growth(info, ticker_obj, fwd_pe):
             return g, 'fallback_eps_delta'
 
     return 0, None
+
+
+STEADY_GROWTH = 10.0  # %/yr: a short-term rate up to this is taken as it is, see _hold_short_term
+
+
+def _hold_short_term(growth, ticker_obj):
+    """The growth to use when no 5Y source is available, or when Yahoo's PEG implies a rate outside 3-150%
+    (Dec 2026: AMD 2.0%, TXN 0.5%, too low to be a consensus: FMP's analysts had AMD near 40%).
+
+    ``growth`` is then a 1-2 year rate (``_fallback_growth``, after both caps): fine up to STEADY_GROWTH, above it
+    often a rebound (TXN: +66% this year, +28% next) that forward EPS already holds, so it is held to next fiscal
+    year's revenue growth. It stays a rough figure (against the 5Y estimate of 65 companies that have both, it is
+    typically off by a factor of 1.5), so the scan and the portal label it (``is_stand_in``)."""
+    revenue = _fy_growth(ticker_obj, 'revenue_estimate')[1]
+    return growth if revenue is None else min(growth, max(revenue, STEADY_GROWTH))
+
+
+def is_stand_in(sources):
+    """True when ``estimate_growth``'s ``sources`` say its rate is a short-term stand-in, not a 5Y estimate."""
+    return any(str(s).startswith('fallback') for s in sources or [])
 
 
 # Next-year cap (see _cap_at_next_year): a fiscal year whose consensus growth runs above REBOUND_RATIO x the
@@ -295,6 +317,7 @@ def estimate_growth(symbol, info, ticker_obj, fwd_pe, enrich=False):
         if fund_cap and fallback_g > fund_cap * 1.5:
             fallback_g = fallback_g * 0.6 + fund_cap * 0.4
         fallback_g, capped = _cap_at_next_year(fallback_g, ticker_obj, fmp_outyears)
+        fallback_g = _hold_short_term(fallback_g, ticker_obj)
         return fallback_g, [fallback_src] + (['fy1_cap'] if capped else [])
 
     return 0, []

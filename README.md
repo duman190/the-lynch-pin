@@ -11,6 +11,7 @@ A Peter Lynch-inspired **GARP (Growth at a Reasonable Price)** stock screener an
 │   ├── lynch_pin_core.py           # Core GARP engine (NTM PEG, reconstructed 5Y PEG history, ROI)
 │   ├── cyclical_roi.py             # Continuous 4-lever cyclical ROI normalization & regime classifier
 │   ├── growth_estimator.py         # Multi-source 5Y EPS growth (Yahoo + FMP + fundamental/FY1 caps)
+│   ├── statements.py               # Yahoo statement rows by every name Yahoo has used (revenue, EBITDA…)
 │   ├── income_statement_grader.py  # Quant income statement waterfall grader (A++ → D)
 │   ├── balance_sheet_grader.py     # Synthetic credit rating (Damodaran methodology, AAA → D)
 │   ├── technical_timing.py         # Trend, momentum, accumulation zone & 6M directional edge
@@ -108,6 +109,7 @@ Forward 5Y EPS growth (`engine/growth_estimator.py`) blends consensus sources an
 | **Yahoo PEG** | `Forward PE / PEG Ratio` | Always |
 | **FMP Analyst Estimates** | 5Y forward EPS CAGR | `--top` / enriched mode (`FMP_API_KEY`) |
 | **Fundamental Cap** | 3Y trailing Revenue CAGR + Margin Expansion + Buybacks | If avg > 1.5× cap → `0.6 × avg + 0.4 × cap` |
+| **Short-term stand-in** | Compounded `0y` / `+1y` consensus EPS growth; above 10% it is held to next year's revenue growth (never below 10%) | No usable 5Y estimate: no Yahoo PEG, or one implying under 3% or over 150% a year. Labelled in the scan table and the portal |
 | **Next-Year Cap (`fy1_cap`)** | Yahoo `+1y` consensus EPS growth (or FMP out-year / `+1y` revenue trend when next year is a one-off dip) | Caps 5Y rate after a rebound year (`0y > 1.5× 5Y`) or when `5Y ≥ 20%` |
 
 Next to **5Y Growth (fwd)**, charts and the portal show **5Y Trend (trl)** — Barra's OLS slope of the last 5 annual diluted EPS values (SEC 10-K split-adjusted + TTM) divided by mean `|EPS|`. Unlike a CAGR, it handles loss years and sign changes cleanly. Reverse-DCF commentary weighs the forward forecast against this trailing trend to flag re-accelerations, turnarounds, or sharp slowdowns.
@@ -122,7 +124,7 @@ To avoid trailing-EPS distortions from one-off gains or low-base inflections, `e
 | **Blended growth** | `max((k × realized_rev_CAGR + (5 − k) × proj_5Y) / 5, 4%)` |
 | **PEG(t)** | `(price(t) / fwd_eps_proxy(t)) / blended_growth(t)` |
 
-Forward EPS is **NTM consensus** (weighted blend of Yahoo's `0y` and `+1y` fiscal-year estimates), putting every company on the same 12-month horizon. Historical TTM revenue and EPS come from SEC EDGAR `companyfacts` (with Yahoo / PE-volatility fallbacks when unavailable).
+Forward EPS is **NTM consensus** (weighted blend of Yahoo's `0y` and `+1y` fiscal-year estimates), putting every company on the same 12-month horizon. Historical TTM revenue and EPS come from SEC EDGAR `companyfacts` (with Yahoo / PE-volatility fallbacks when unavailable): each sum covers 4 consecutive quarters, with fiscal Q4 taken as the 10-K's year less its first 9 months, and revenue follows the XBRL tag the company files today.
 
 ### 3. 5Y ROI Projections & Cyclical DCF Normalization
 
@@ -136,7 +138,7 @@ For steady compounders (`w_cyc = 0`), EPS compounds over 5 years along a **linea
   - High-growth (`≥20%`): `min(mean_peg, max(0.8, 1.5 − 0.5 × (growth/30 − 1)))`
 - **Scenarios:**
   - When `curr_peg ≤ mean_peg`: Base = `terminal_peg`, Bull = `terminal_peg + 0.5σ`, Bear = `min(curr_peg, max(terminal_peg − 0.5σ, 0.5 × terminal_peg))`
-  - When `curr_peg > mean_peg`: anchors on today's multiple holding — Bull = `min(curr_peg, cap)`, Base = `bull − 0.5σ` (≥50% of bull), Bear = `bull − 1.0σ` (≥25% of bull)
+  - When `curr_peg > mean_peg`: the premium over the mean fades — Base keeps half of it (`mean_peg + 0.5 × (curr_peg − mean_peg)`, capped like the terminal PEG), Bull is the higher of today's PEG (capped) and `base + 0.5σ`, Bear keeps a quarter. The two cases meet at the mean, and no scenario's return rises with the price
 - **Total Return:** `ROI = ((terminal_peg × terminal_growth × projected_EPS) / price)^(1/5) − 1 + dividend_yield` (forward cash dividend yield from Yahoo, scaled down if payout >100%; index floors use dividend-adjusted ETF returns like `SPY`).
 
 #### B. Continuous 4-Lever Cyclical Normalization (`engine/cyclical_roi.py`)
@@ -168,7 +170,7 @@ Clicking **DCF model** on any ticker opens the live 5-year Bear / Base / Bull ta
 ## Fundamental & Technical Modules
 
 - **Income Statement Grading (`engine/income_statement_grader.py`)** — Waterfall YoY comparison of Revenue, COGS, OpEx, Operating Income, and EPS against revenue growth → letter grade (`A++` to `D`).
-- **Balance Sheet Credit Rating (`engine/balance_sheet_grader.py`)** — Synthetic S&P-style rating (`AAA` → `D`) from [Damodaran's interest coverage table](https://pages.stern.nyu.edu/~adamodar/New_Home_Page/valquestions/syntrating.htm) (`IntCov`), notched ±1–2 grades by `ND/EBITDA`, `Cash/Debt`, and `Svc/FCF%`.
+- **Balance Sheet Credit Rating (`engine/balance_sheet_grader.py`)** — Synthetic S&P-style rating (`AAA` → `D`) from [Damodaran's interest coverage table](https://pages.stern.nyu.edu/~adamodar/New_Home_Page/valquestions/syntrating.htm) (`IntCov`), notched ±1–2 grades by `ND/EBITDA`, `Cash/Debt`, and `Svc/FCF%` (no free cash flow to pay interest from costs two). Coverage uses only quarters that report both operating income and interest; a company with net debt but no reported interest is charged 5% of it.
 - **Technical Timing (`engine/technical_timing.py`)** — 1Y daily price trend (`BULLISH` / `NEUTRAL` / `BEARISH` / `ACCUMULATION`), 14-period `RSI`, `% vs SMA200`, `ATR Compression`, and `Accumulation Zone` (`SMA200 ± 1 ATR`).
 - **6M Directional Edge (`engine/technical_timing.py`)** — 180-day backtest combining order-flow intensity, IV-derived expected moves, trend regime, and relative strength: `BULL` (>60% acc) favors cash-secured puts on dips; `BEAR` (>60% acc) favors covered calls on bounces.
 

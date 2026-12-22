@@ -1,5 +1,7 @@
 import pandas as pd
 
+from engine.statements import CASH, DEBT, EBITDA, INTEREST, row
+
 # Damodaran's interest coverage ratio -> synthetic rating lookup
 # Source: Damodaran Online (NYU Stern) - updated thresholds for large-cap firms
 # Format: (min_coverage, rating, numeric_score)
@@ -29,6 +31,12 @@ _COVERAGE_TABLE = [
 
 # Numeric score -> rating string (for final output after adjustments)
 _SCORE_TO_RATING = {s: r for (_, r, s) in _COVERAGE_TABLE}
+
+
+# Interest rate assumed on the net debt of a company that reports no interest expense (AAPL and TROW fold it into
+# other income): around an investment-grade coupon, so a large debt still counts against the rating. Debt that
+# cash covers is left out: it could be paid off tomorrow, and is often a 0% convertible (LIF)
+_ASSUMED_RATE = 0.05
 
 
 def _coverage_to_score(coverage):
@@ -65,10 +73,10 @@ def _notch_adjust(base_score, net_debt_ebitda, cash_debt_ratio, debt_fcf_pct):
     if debt_fcf_pct is not None:
         if debt_fcf_pct < 15:
             adj += 1
+        elif debt_fcf_pct > 80:       # infinite when there is no free cash flow to pay it from
+            adj -= 2
         elif debt_fcf_pct > 50:
             adj -= 1
-        elif debt_fcf_pct > 80:
-            adj -= 2
 
     return max(0, min(20, base_score + adj))
 
@@ -83,7 +91,8 @@ def grade_ticker(ticker_obj):
         ticker_obj: yfinance Ticker object (with session)
 
     Returns:
-        dict with 'rating' and 'metrics', or None if insufficient data
+        dict with 'rating', 'metrics' and 'interest' ('reported', 'estimated' or 'none': what the coverage
+        rests on), or None if insufficient data
     """
     try:
         bs = ticker_obj.quarterly_balance_sheet
@@ -93,46 +102,46 @@ def grade_ticker(ticker_obj):
         if bs is None or bs.empty or inc is None or inc.empty:
             return None
 
-        # Use latest quarter balance sheet
-        latest_bs = bs.iloc[:, 0]
+        # The newest quarter with a full balance sheet: Yahoo lists a just-reported one with only its share count
+        # for days to weeks, and a debt missing there is not "no debt"
+        assets = row(bs, 'Total Assets')
+        newest = next((c for c in bs.columns if assets is None or pd.notna(assets[c])), bs.columns[0])
 
-        # TTM financials (sum last 4 quarters)
-        def _ttm_sum(df, field):
-            if field not in df.index:
-                return None
-            vals = df.loc[field].head(4).dropna()
-            return float(vals.sum()) if len(vals) >= 2 else None
+        def _latest(*names):
+            vals = (bs.loc[n, newest] for n in names if n in bs.index)
+            return next((float(v) for v in vals if pd.notna(v)), None)
 
-        # Core inputs
-        total_debt = None
-        for field in ['Total Debt', 'Long Term Debt', 'Long Term Debt And Capital Lease Obligation']:
-            if field in latest_bs.index and pd.notna(latest_bs.get(field)):
-                total_debt = float(latest_bs[field])
-                break
+        def _quarters(df, *names):
+            """The row's values in the 4 newest quarters (missing ones left out)."""
+            r = row(df, *names)
+            return r.head(4).dropna().astype(float) if r is not None else pd.Series(dtype=float)
 
-        cash = None
-        for field in ['Cash And Cash Equivalents', 'Cash Cash Equivalents And Short Term Investments']:
-            if field in latest_bs.index and pd.notna(latest_bs.get(field)):
-                cash = float(latest_bs[field])
-                break
+        def _yearly(vals):
+            """A year's flow from the 2-4 quarters reported, else None."""
+            return float(vals.mean() * 4) if len(vals) >= 2 else None
 
-        op_income = _ttm_sum(inc, 'Operating Income')
-        interest_exp = _ttm_sum(inc, 'Interest Expense')
-        ebitda = _ttm_sum(inc, 'EBITDA')
-        fcf = None
-        if cf is not None and not cf.empty:
-            fcf = _ttm_sum(cf, 'Free Cash Flow')
+        total_debt, cash = _latest(*DEBT), _latest(*CASH)
 
-        # Interest coverage ratio (primary metric)
-        no_debt_service = False
-        if op_income is not None and interest_exp and abs(interest_exp) > 0:
-            coverage = op_income / abs(interest_exp)
-        elif op_income and op_income > 0:
-            # No debt or zero cost to service = AAA, show N/A for coverage metrics
-            coverage = 999.0
-            no_debt_service = True
-        else:
+        op_income = _quarters(inc, 'Operating Income')
+        if len(op_income) < 2:
             return None
+        ebitda = _yearly(_quarters(inc, *EBITDA))
+        fcf = _yearly(_quarters(cf, 'Free Cash Flow'))
+
+        # Interest: as reported, over the quarters that have both it and operating income (Yahoo can list it for
+        # 2 of 4: CRM). Not reported: assumed on the net debt, never read as "no debt to service"
+        interest = _quarters(inc, *INTEREST).abs()
+        both = op_income.index.intersection(interest.index[interest > 0])
+        if len(both) >= 2:
+            basis, yearly_interest = 'reported', _yearly(interest[both])
+            coverage = float(op_income[both].sum() / interest[both].sum())
+        elif op_income.sum() <= 0:
+            return None  # losses and no reported interest: nothing to rate
+        elif (total_debt or 0) > (cash or 0):
+            basis, yearly_interest = 'estimated', (total_debt - (cash or 0)) * _ASSUMED_RATE
+            coverage = _yearly(op_income) / yearly_interest
+        else:
+            basis, yearly_interest, coverage = 'none', None, 999.0  # no debt, or cash to pay it off = AAA
 
         # Secondary metrics
         net_debt_ebitda = None
@@ -144,21 +153,23 @@ def grade_ticker(ticker_obj):
             cash_debt_ratio = cash / total_debt
 
         debt_fcf_pct = None
-        if interest_exp and abs(interest_exp) > 0 and fcf and fcf > 0:
-            debt_fcf_pct = (abs(interest_exp) / fcf) * 100
+        if yearly_interest and fcf is not None:
+            debt_fcf_pct = yearly_interest / fcf * 100 if fcf > 0 else float('inf')
 
         # Score and adjust
         base_score = _coverage_to_score(coverage)
         final_score = _notch_adjust(base_score, net_debt_ebitda, cash_debt_ratio, debt_fcf_pct)
         rating = _SCORE_TO_RATING.get(final_score, 'NR')
 
+        reported = basis == 'reported'  # an assumed interest counts in the rating; its ratios are not shown
         return {
             'rating': rating,
+            'interest': basis,
             'metrics': [
-                ('IntCov', None if no_debt_service else coverage),
+                ('IntCov', coverage if reported else None),
                 ('ND/EBITDA', net_debt_ebitda),
                 ('Cash/Debt', cash_debt_ratio),
-                ('Svc/FCF%', None if no_debt_service else debt_fcf_pct),
+                ('Svc/FCF%', debt_fcf_pct if reported and debt_fcf_pct != float('inf') else None),
             ]
         }
     except Exception:

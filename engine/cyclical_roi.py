@@ -27,6 +27,8 @@ import time
 import numpy as np
 import pandas as pd
 
+from engine.statements import REVENUE, row
+
 YEARS = 5
 SCENARIOS = ("bear", "base", "bull")
 WEIGHTS = {"bear": 0.25, "base": 0.50, "bull": 0.25}
@@ -148,8 +150,9 @@ def _estimate_anchors(engine, peg_proj):
     if isinstance(qinc, pd.DataFrame) and not qinc.empty:
         cols = sorted(qinc.columns, reverse=True)[:4]
         if len(cols) == 4:
-            if "Total Revenue" in qinc.index:
-                vals = [_fin(qinc.loc["Total Revenue", c]) for c in cols]
+            revenue = row(qinc, *REVENUE)
+            if revenue is not None:
+                vals = [_fin(revenue[c]) for c in cols]
                 if all(v is not None for v in vals):
                     ttm_rev = sum(vals)
             if "Net Income" in qinc.index:
@@ -158,8 +161,9 @@ def _estimate_anchors(engine, peg_proj):
                     ttm_ni = sum(vals)
     if (not ttm_rev or ttm_rev <= 0) and isinstance(inc, pd.DataFrame) and not inc.empty:
         col = max(inc.columns)
-        if "Total Revenue" in inc.index:
-            ttm_rev = _fin(inc.loc["Total Revenue", col])
+        revenue = row(inc, *REVENUE)
+        if revenue is not None:
+            ttm_rev = _fin(revenue[col])
         if "Net Income" in inc.index:
             ttm_ni = _fin(inc.loc["Net Income", col])
     if not ttm_rev or ttm_rev <= 0:
