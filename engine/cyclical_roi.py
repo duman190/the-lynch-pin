@@ -37,10 +37,12 @@ SHARES_CLAMP = 6.0
 CONVERSION_BOUNDS = (0.3, 1.3)
 EXCLUDED_SECTORS = frozenset({"Financial Services", "Real Estate"})
 
+# 'Revenues' first: where both are tagged (agribusiness, equipment rental, autos, utilities, fintech),
+# 'Revenues' is total GAAP revenue and ASC 606 contract revenue is only a subset (CHTR, ADM, BG, URI, GM).
 _REV_TAGS = (
+    "Revenues",
     "RevenueFromContractWithCustomerExcludingAssessedTax",
     "RevenueFromContractWithCustomerIncludingAssessedTax",
-    "Revenues",
     "SalesRevenueNet",
     "SalesRevenueGoodsNet",
     "RegulatedAndUnregulatedOperatingRevenue",
@@ -78,7 +80,7 @@ def _solve_growth(k, g_base):
     return (lo + hi) / 2
 
 
-def sec_annual_series(gaap, tags, years=10):
+def sec_annual_series(gaap, tags, years=10, positive_only=False):
     """Merge latest-filed 10-K annual USD series across alias tags (priority order) for last N fiscal years."""
     if not isinstance(gaap, dict):
         return {}
@@ -87,7 +89,7 @@ def sec_annual_series(gaap, tags, years=10):
         units = (gaap.get(tag) or {}).get("units") or {}
         entries = units.get("USD") or []
         for e in entries:
-            if e.get("form") != "10-K" or not e.get("start") or not e.get("end") or not e.get("filed"):
+            if e.get("form") not in ("10-K", "10-K/A") or not e.get("start") or not e.get("end") or not e.get("filed"):
                 continue
             try:
                 end = pd.Timestamp(e["end"])
@@ -96,7 +98,7 @@ def sec_annual_series(gaap, tags, years=10):
                 continue
             if 335 <= days <= 390 and e.get("val") is not None:
                 val = _fin(e["val"])
-                if val is None:
+                if val is None or (positive_only and val <= 0):
                     continue
                 yr = end.year
                 prev = by_year.get(yr)
@@ -228,7 +230,7 @@ def compute_cycle_profile(facts_gaap, info, ntm_rev, ntm_margin, ticker=None):
         return {"w_cyc": 0.0, "cyclicality": 0.0, "stretch": 0.0, "regime": reg,
                 "phase": "", "excluded": sector, "n_yrs": 0}
 
-    revs = sec_annual_series(facts_gaap, _REV_TAGS, 10)
+    revs = sec_annual_series(facts_gaap, _REV_TAGS, 10, positive_only=True)
     nis = sec_annual_series(facts_gaap, _NI_TAGS, 10)
     ois = sec_annual_series(facts_gaap, _OI_TAGS, 10)
     ocfs = sec_annual_series(facts_gaap, OCF_TAGS, 10)

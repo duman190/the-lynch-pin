@@ -96,7 +96,7 @@ def _near(series, when, days=MATCH_DAYS):
     return series[best] if best is not None and abs((best - when).days) <= days else None
 
 
-def _sec_annual(gaap, tags, units=("USD",)):
+def _sec_annual(gaap, tags, units=("USD",), positive_only=False):
     """{fiscal year end: value} from the 10-K facts of ``tags`` (first tag wins per year: companies switch revenue
     tags over the years), the latest filing per year (a 10-K restates the years it shows)."""
     import pandas as pd
@@ -106,11 +106,11 @@ def _sec_annual(gaap, tags, units=("USD",)):
         entries = next((unit[u] for u in units if u in unit), [])
         seen = {}
         for e in entries:
-            if e.get("form") != "10-K" or not e.get("start") or not e.get("end") or not e.get("filed"):
+            if e.get("form") not in ("10-K", "10-K/A") or not e.get("start") or not e.get("end") or not e.get("filed"):
                 continue
             end, start = pd.Timestamp(e["end"]), pd.Timestamp(e["start"])
-            if 340 <= (end - start).days <= 380 and (end not in seen or e["filed"] > seen[end][1]):
-                if (v := _fin(e.get("val"))) is not None:
+            if 340 <= (end - start).days <= 385 and (end not in seen or e["filed"] > seen[end][1]):
+                if (v := _fin(e.get("val"))) is not None and (not positive_only or v > 0):
                     seen[end] = (v, e["filed"])
         for end, (v, _) in seen.items():
             if _near(out, end) is None:
@@ -141,7 +141,7 @@ def _history(engine, info, same_currency):
     gaap = (((getattr(engine, "_companyfacts_cache", None) or {}).get("facts") or {}).get("us-gaap")) or {}
     if gaap:
         from engine.lynch_pin_core import _SEC_REV_TAGS
-        sec_rev = _sec_annual(gaap, _SEC_REV_TAGS)
+        sec_rev = _sec_annual(gaap, _SEC_REV_TAGS, positive_only=True)
         both = [(y, s) for s, y in ((sec_rev[d], _near(rev, d)) for d in sec_rev) if y is not None]
         if both and all(abs(s - y) <= 0.03 * abs(y) for y, s in both):
             sec = {"ni": _sec_annual(gaap, _SEC_NI), "ocf": _sec_annual(gaap, _SEC_OCF),

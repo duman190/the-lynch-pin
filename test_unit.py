@@ -2402,6 +2402,82 @@ class TestHistoricalPegReconstruction(unittest.TestCase):
         q = parse(Contract=y22 + self._year(2023, [5, 5, 5, 5]), Total=y23 + y24)
         self.assertEqual((str(q.index[0].date()), len(q)), ('2023-03-31', 8))
 
+    def test_sec_rev_priority_and_empty_or_sparse_primary_fallthrough(self):
+        from engine.lynch_pin_core import LynchPinEngine, _SEC_REV_TAGS
+        from engine.cyclical_roi import _REV_TAGS, sec_annual_series
+        self.assertEqual(_SEC_REV_TAGS[0], 'Revenues')
+        self.assertEqual(_REV_TAGS[0], 'Revenues')
+        # When both tags have complete TTM ending on the same date, 'Revenues' wins over partial ASC-606 contract rev
+        gaap = {
+            'Revenues': {'units': {'USD': self._year(2024, [100, 100, 100, 100]) + self._year(2025, [110, 110, 110, 110])}},
+            'RevenueFromContractWithCustomerExcludingAssessedTax': {
+                'units': {'USD': self._year(2024, [20, 20, 20, 20]) + self._year(2025, [25, 25, 25, 25])}},
+        }
+        q = LynchPinEngine._parse_sec_quarterly(gaap, _SEC_REV_TAGS, ['USD'])
+        self.assertAlmostEqual(q['2025-12-31'], 110.0)
+        self.assertAlmostEqual(sec_annual_series(gaap, _REV_TAGS, positive_only=True)[2025], 440.0)
+        # All-zero 'Revenues' (FLS-like) falls through to contract revenue in both quarterly and cyclical annual parsers
+        zero_gaap = {
+            'Revenues': {'units': {'USD': self._year(2024, [0, 0, 0, 0]) + self._year(2025, [0, 0, 0, 0])}},
+            'RevenueFromContractWithCustomerExcludingAssessedTax': gaap['RevenueFromContractWithCustomerExcludingAssessedTax'],
+        }
+        self.assertAlmostEqual(LynchPinEngine._parse_sec_quarterly(zero_gaap, _SEC_REV_TAGS, ['USD'])['2025-12-31'], 25.0)
+        self.assertAlmostEqual(sec_annual_series(zero_gaap, _REV_TAGS, positive_only=True)[2025], 100.0)
+        # Sparse 'Revenues' lacking consecutive quarters for TTM (NTAP-like) yields to complete contract revenue
+        f = self._fact
+        sparse_gaap = {
+            'Revenues': {'units': {'USD': [f('2025-07-01', '2025-09-30', 50, '2025-11-01'),
+                                           f('2025-10-01', '2025-12-31', 55, '2026-02-01')]}},
+            'RevenueFromContractWithCustomerExcludingAssessedTax': gaap['RevenueFromContractWithCustomerExcludingAssessedTax'],
+        }
+        self.assertAlmostEqual(LynchPinEngine._parse_sec_quarterly(sparse_gaap, _SEC_REV_TAGS, ['USD'])['2025-12-31'], 25.0)
+
+    def test_sec_q4_start_drift_overlapping_dedup_and_ttm_epsilon(self):
+        from engine.lynch_pin_core import LynchPinEngine, _ttm_windows
+        f = self._fact
+        # 1-day start drift between 10-K (2022-12-31) and restated 9M (2022-12-30 vs 2023-01-01): latest 9M wins
+        drift = [
+            f('2023-01-01', '2023-03-31', 10, '2023-05-01'),
+            f('2023-04-01', '2023-06-30', 11, '2023-08-01'),
+            f('2023-07-01', '2023-09-30', 12, '2023-11-01'),
+            f('2023-01-01', '2023-09-30', 33, '2023-11-01'),
+            f('2022-12-30', '2023-09-30', 34, '2024-11-01'),  # restated comparative 9M (newer filed)
+            f('2022-12-31', '2023-12-31', 50, '2024-02-15', '10-K'),
+        ]
+        q_drift = LynchPinEngine._sec_tag_quarters({'units': {'USD': drift}}, ['USD'])
+        self.assertAlmostEqual(q_drift['2023-12-31'], 16.0)  # 50 - 34
+
+        # Within-tag 52/53-week calendar drift (3d apart, ATI/CIEN-like) & FYE shift (31d apart, FERG-like):
+        # latest filing wins so consecutive quarters stay clean for _ttm_windows
+        overlap = [
+            f('2022-01-01', '2022-03-31', 100, '2022-05-01'),
+            f('2022-01-03', '2022-04-03', 100, '2024-02-20', '10-K'),  # 3d later calendar date, newer filing
+            f('2022-04-01', '2022-06-30', 110, '2022-08-01'),
+            f('2022-04-04', '2022-07-03', 110, '2024-02-20', '10-K'),
+            f('2022-07-04', '2022-10-02', 120, '2024-02-20', '10-K'),
+            f('2022-10-03', '2023-01-01', 130, '2024-02-20', '10-K'),
+            f('2022-08-01', '2022-10-31', 999, '2022-12-01'),  # 29d from 2022-10-02, older filing -> dropped
+        ]
+        q_ov = LynchPinEngine._sec_tag_quarters({'units': {'USD': overlap}}, ['USD'])
+        self.assertEqual([str(d.date()) for d in q_ov.index], ['2022-04-03', '2022-07-03', '2022-10-02', '2023-01-01'])
+        self.assertAlmostEqual(_ttm_windows(q_ov).iloc[0], 460.0)
+
+        # Cross-tag splice skips near-duplicate quarter dates within 45d
+        splice_gaap = {
+            'Revenues': {'units': {'USD': self._year(2023, [10, 11, 12, 13]) + self._year(2024, [14, 15, 16, 17])}},
+            'SalesRevenueNet': {'units': {'USD': self._year(2022, [8, 9, 10, 11]) + self._year(2023, [10, 11, 12, 13])
+                                          + [f('2023-01-02', '2023-04-02', 10, '2023-05-05')]}},
+        }
+        q_sp = LynchPinEngine._parse_sec_quarterly(splice_gaap, ['Revenues', 'SalesRevenueNet'], ['USD'])
+        self.assertTrue((q_sp.index.to_series().diff().dt.days.dropna() >= 45).all())
+
+        # _sec_ttm rejects IEEE-754 float zero residuals (e.g. 0.1 + 0.2 - 0.3 = 5.55e-17) while keeping valid EPS
+        dates = pd.date_range('2022-03-31', periods=8, freq='QE')
+        eps_q = pd.Series([0.1, 0.2, -0.3, 0.0, 0.1, 0.2, -0.3, 0.01], index=dates)
+        self.assertIsNone(LynchPinEngine._sec_ttm(eps_q))  # only 1 valid positive TTM (0.01), residuals filtered out
+        eps_ok = pd.Series([0.01] * 7, index=pd.date_range('2022-03-31', periods=7, freq='QE'))
+        self.assertEqual(len(LynchPinEngine._sec_ttm(eps_ok)), 4)
+
     def _make_engine(self, fwd_eps=5.0, revenue=None):
         """Engine with constant price=100, TTM EPS=4, optional TTM revenue."""
         from engine.lynch_pin_core import LynchPinEngine
@@ -2541,6 +2617,11 @@ class TestEpsTrend(unittest.TestCase):
         pts_no_q, _ = self._no_eps(self.SEC_YEARS, self.SPLIT)._annual_eps_points()
         self.assertEqual([round(v, 2) for _, v in pts_no_q], [1.0, 2.0, 3.0, 4.0, 5.0])
         self.assertIsNone(self._no_eps(None, info=self.QUOTE)._trailing_eps_trend())
+        # Spin-off splits in (1/1.5, 1.5) (e.g. WDC 1.323) must not divide pre-spinoff annual EPS (matches _sec_tag_quarters)
+        spinoff = pd.Series([10.0, 1.323], index=pd.DatetimeIndex(['2023-06-10', '2025-02-24']))
+        ann = self._no_eps(self.SEC_YEARS, spinoff)._sec_annual_eps()
+        self.assertAlmostEqual(ann[pd.Timestamp('2021-12-31')], 1.0)  # divided by 10.0, NOT 13.23
+        self.assertAlmostEqual(ann[pd.Timestamp('2024-12-31')], 4.0)  # untouched by 1.323 spin-off
 
     def test_young_listing_and_missing_data(self):
         from engine.lynch_pin_core import LynchPinEngine

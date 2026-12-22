@@ -103,15 +103,27 @@ def _is_real_yf_ticker(ticker):
 
 # Raise it with any change that moves PEG, deviation, growth or ROI for the same market data: scans keep it with
 # their picks, and numbers from two versions are never compared (social.scan_archive.since_line). 2 = Dec 2026:
-# fiscal Q4s in the SEC sums, short-term growth held, scenarios that never rise with the price
-MODEL_VERSION = 3
+# fiscal Q4s in the SEC sums, short-term growth held, scenarios that never rise with the price. 4 = Dec 2026:
+# SEC total-revenue priority, Q4 drift & overlapping-quarter dedup, spin-off split consistency
+MODEL_VERSION = 4
 
-# XBRL tags/units for quarterly series extraction (in priority order)
+# XBRL tags/units for quarterly series extraction (in priority order). 'Revenues' first (matching
+# income_statement_grader): where both are tagged (lenders, insurers, REITs, agribusiness, leasing, fintech),
+# 'Revenues' is total GAAP revenue and the ASC 606 contract tag is only a subset.
 _SEC_EPS_TAGS = ['EarningsPerShareDiluted']
 _SEC_EPS_UNITS = ['USD/shares', 'EUR/shares', 'GBP/shares', 'JPY/shares']
-_SEC_REV_TAGS = ['RevenueFromContractWithCustomerExcludingAssessedTax', 'Revenues',
+_SEC_REV_TAGS = ['Revenues', 'RevenueFromContractWithCustomerExcludingAssessedTax',
                  'SalesRevenueNet', 'RevenueFromContractWithCustomerIncludingAssessedTax']
 _SEC_REV_UNITS = ['USD']
+_SEC_FORMS = frozenset(('10-Q', '10-K', '10-Q/A', '10-K/A'))
+_SEC_ANNUAL_FORMS = frozenset(('10-K', '10-K/A'))
+
+
+def _real_splits(splits):
+    """Splits that restate per-share filings; smaller ratios in (1/1.5, 1.5) are spin-offs Yahoo lists as splits."""
+    if splits is None or (hasattr(splits, 'empty') and splits.empty):
+        return []
+    return [(d, r) for d, r in splits.items() if r >= 1.5 or r <= 1 / 1.5]
 
 
 def _ttm_windows(quarters):
@@ -575,18 +587,18 @@ class LynchPinEngine:
     @staticmethod
     def _sec_tag_quarters(tag_facts, unit_keys, splits=None):
         """One XBRL tag's single-quarter values from 10-Q/10-K filings, signed, by quarter end. The latest
-        filing wins per period (restatements).
+        filing wins per period (restatements), including across overlapping calendar shifts (<55 days apart).
 
         A 10-K reports the fiscal Q4 only inside its year, so each missing Q4 is the year less the 9 months to
-        Q3. ``splits`` (per-share tags): each value is divided by the splits since it was filed, which puts a
-        year and its 9 months on one share count even when only one of them was restated."""
+        Q3 (allowing up to 5 days of start-date drift). ``splits`` (per-share tags): each value is divided by the
+        real splits since it was filed, which puts a year and its 9 months on one share count even when only one
+        of them was restated."""
         units = tag_facts.get('units') or {}
         entries = next((units[u] for u in unit_keys if u in units), None)
         if entries is None:
             entries = next(iter(units.values()), [])
 
-        # Smaller ratios are spin-offs that Yahoo lists as splits: per-share results are not restated for them
-        real = [(d, r) for d, r in splits.items() if r >= 1.5 or r <= 1 / 1.5] if splits is not None else []
+        real = _real_splits(splits)
         factors = {}  # filing date -> product of the splits after it
 
         def adjusted(val, filed):
@@ -598,31 +610,41 @@ class LynchPinEngine:
                 factors[filed] = f
             return val / factors[filed]
 
-        quarters, years, nine = {}, {}, {}  # period -> (value, filed)
+        quarters, years, nine = {}, {}, {}  # end -> (val, filed) / end -> (start, val, filed) / (start, end) -> (val, filed)
         for e in entries:
-            if e.get('form') not in ('10-Q', '10-K') or not e.get('start') or not e.get('filed') \
+            if e.get('form') not in _SEC_FORMS or not e.get('start') or not e.get('end') or not e.get('filed') \
                     or e.get('val') is None:
                 continue
             start, end = date.fromisoformat(e['start']), date.fromisoformat(e['end'])
             days = (end - start).days
             if 80 <= days < 120:
-                box, key = quarters, end
-            elif 340 <= days <= 380:
-                box, key = years, (start, end)
+                if end not in quarters or e['filed'] > quarters[end][1]:
+                    quarters[end] = (e['val'], e['filed'])
+            elif 340 <= days <= 385:
+                if end not in years or e['filed'] > years[end][2]:
+                    years[end] = (start, e['val'], e['filed'])
             elif 250 <= days <= 290:
-                box, key = nine, (start, end)
-            else:
-                continue
-            if key not in box or e['filed'] > box[key][1]:
-                box[key] = (e['val'], e['filed'])
+                key = (start, end)
+                if key not in nine or e['filed'] > nine[key][1]:
+                    nine[key] = (e['val'], e['filed'])
 
-        out = {end: adjusted(*v) for end, v in quarters.items()}
-        for (start, end), v in years.items():
-            if end in out:
+        # Deduplicate overlapping single quarters (<55 days apart from 52/53-week calendar drift or a
+        # fiscal-year-end change): the latest filing wins so 4Q TTM windows never double-count a quarter.
+        kept = {}
+        for end, (val, filed) in sorted(quarters.items(), key=lambda kv: (kv[1][1], kv[0]), reverse=True):
+            if any(abs((end - k).days) < 55 for k in kept):
                 continue
-            ytd = next((n for (s, e), n in nine.items() if s == start and 60 <= (end - e).days <= 120), None)
-            if ytd is not None:
-                out[end] = adjusted(*v) - adjusted(*ytd)
+            kept[end] = (val, filed)
+
+        out = {end: adjusted(val, filed) for end, (val, filed) in kept.items()}
+        for end, (start, val, filed) in sorted(years.items(), key=lambda kv: (kv[1][2], kv[0]), reverse=True):
+            if any(abs((end - k).days) < 55 for k in out):
+                continue
+            cands = [n for (s, e), n in nine.items()
+                     if abs((s - start).days) <= 5 and 60 <= (end - e).days <= 120]
+            if cands:
+                ytd = max(cands, key=lambda n: n[1])  # latest filing wins on restated 9M start drift
+                out[end] = adjusted(val, filed) - adjusted(*ytd)
         s = pd.Series(out, dtype=float)
         s.index = pd.to_datetime(s.index)
         return s.sort_index()
@@ -631,26 +653,38 @@ class LynchPinEngine:
     def _parse_sec_quarterly(cls, facts_gaap, tags, unit_keys, splits=None):
         """Single-quarter series from SEC XBRL us-gaap facts (``_sec_tag_quarters``), signed, by quarter end.
 
-        The tag that runs to the latest quarter is used, the first of ``tags`` on a tie: a company that changed
-        tags leaves the old one behind, years out of date (NVDA's contract revenue ends in January 2020). Older
-        quarters it lacks come from the other tags, where those agree with it on the quarters both report."""
+        The tag whose valid TTM series runs to the latest quarter is used (ignoring all-zero tags, and using
+        ``tags`` priority on a tie): a company that changed tags leaves the old one behind (NVDA's contract
+        revenue ends in January 2020), while sparse/partial newer tags without consecutive quarters lose to
+        complete ones (NTAP). Older quarters it lacks come from other tags that agree on the overlap, skipping
+        near-duplicate dates within 45 days."""
         found = [q for q in (cls._sec_tag_quarters(facts_gaap[t], unit_keys, splits)
-                             for t in tags if t in facts_gaap) if len(q)]
+                             for t in tags if t in facts_gaap) if len(q) and q.abs().max() > 1e-4]
         if not found:
             return pd.Series(dtype=float, index=pd.DatetimeIndex([]))
-        main = max(found, key=lambda q: q.index[-1])
+
+        def _rank(q):
+            ttm = _ttm_windows(q)
+            ttm = ttm[ttm > 1e-4]
+            return (ttm.index[-1] if len(ttm) else pd.Timestamp.min, q.index[-1])
+
+        main = max(found, key=_rank)
         out = main
         for q in found:
+            if q is main:
+                continue
             both = out.index.intersection(q.index)
-            if q is not main and len(both) and ((q[both] - out[both]).abs() / out[both].abs()).median() <= 0.02:
-                out = pd.concat([out, q[~q.index.isin(out.index)]]).sort_index()
+            if len(both) and ((q[both] - out[both]).abs() / out[both].abs().replace(0, np.nan)).median() <= 0.02:
+                add = q[[all(abs((d - o).days) >= 45 for o in out.index) for d in q.index]]
+                if len(add):
+                    out = pd.concat([out, add]).sort_index()
         return out
 
     @staticmethod
     def _sec_ttm(quarters):
         """Positive trailing-12-month sums of a quarterly series, or None under 4 of them."""
         ttm = _ttm_windows(quarters)
-        ttm = ttm[ttm > 0]
+        ttm = ttm[ttm > 1e-4]  # filter IEEE-754 near-zero cancellation residuals (~1e-17)
         return ttm if len(ttm) >= 4 else None
 
     def _build_ttm_eps_from_sec(self):
@@ -797,8 +831,9 @@ class LynchPinEngine:
 
     def _sec_annual_eps(self):
         """{fiscal year end: diluted EPS} from the 10-K facts of the SEC download the PEG history made ({} when
-        it made none): the latest filing wins per year, divided by the splits since it was filed (a 10-K
-        restates the years it reports; older years stay as filed: NVDA's FY2022 3.85 → 0.385)."""
+        it made none): the latest filing wins per year, divided by the real splits since it was filed (a 10-K
+        restates the years it reports; older years stay as filed: NVDA's FY2022 3.85 → 0.385; spin-off ratios
+        in (0.667, 1.5) are ignored to match ``_sec_tag_quarters``)."""
         facts = getattr(self, '_companyfacts_cache', None)
         try:
             units = facts['facts']['us-gaap']['EarningsPerShareDiluted']['units']
@@ -807,19 +842,22 @@ class LynchPinEngine:
         entries = next((units[u] for u in _SEC_EPS_UNITS if u in units), [])
         seen = {}  # year end -> (val, filed)
         for e in entries:
-            if e.get('form') != '10-K' or not e.get('start') or not e.get('filed'):
+            if e.get('form') not in _SEC_ANNUAL_FORMS or not e.get('start') or not e.get('end') \
+                    or not e.get('filed') or e.get('val') is None:
                 continue
             end = pd.Timestamp(e['end'])
-            if 340 <= (end - pd.Timestamp(e['start'])).days <= 380:
+            if 340 <= (end - pd.Timestamp(e['start'])).days <= 385:
                 if end not in seen or e['filed'] > seen[end][1]:
                     seen[end] = (e['val'], e['filed'])
-        splits = pd.Series(dtype=float, index=pd.DatetimeIndex([]))
-        if seen:
-            s = self._get_splits()
-            if not s.empty:
-                splits = s
-        return {end: val / float(splits[splits.index > pd.Timestamp(filed)].prod())
-                for end, (val, filed) in seen.items()}
+        real = _real_splits(self._get_splits()) if seen else []
+        out = {}
+        for end, (val, filed) in seen.items():
+            f, filed_ts = 1.0, pd.Timestamp(filed)
+            for d, r in real:
+                if d > filed_ts:
+                    f *= r
+            out[end] = val / f
+        return out
 
     def _quote_ttm_eps(self):
         """(latest quarter end, trailing 12-month EPS) from the Yahoo quote the engine already holds, or None."""
