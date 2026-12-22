@@ -11,7 +11,7 @@ import os
 import time
 import pandas as pd
 from engine.http_session import browser_session
-from engine.statements import REVENUE, row
+from engine.statements import REVENUE, annual_shares, row
 
 _SESSION = browser_session(timeout=15, verify=True)
 
@@ -155,11 +155,21 @@ def _fundamental_cap(ticker_obj):
                 margin_delta = (m_new - m_old) / (len(ni) - 1)
 
         buyback_rate = 0.0
-        if bs is not None and 'Ordinary Shares Number' in bs.index:
-            shares = bs.loc['Ordinary Shares Number'].dropna().sort_index()
-            if len(shares) >= 2 and shares.iloc[0] > 0:
-                share_change = (shares.iloc[-1] / shares.iloc[0]) ** (1 / (len(shares) - 1)) - 1
-                buyback_rate = max(-share_change, 0)
+        shares = None
+        if isinstance(bs, pd.DataFrame) and 'Ordinary Shares Number' in bs.index:
+            s = bs.loc['Ordinary Shares Number'].dropna().sort_index()
+            if len(s) >= 2:
+                shares = s
+        if shares is None:
+            shares = annual_shares(ticker_obj, years=4)
+        if shares is not None and len(shares) >= 2 and shares.iloc[0] > 0 and shares.iloc[-1] > 0:
+            yrs = len(shares) - 1
+            if isinstance(shares.index, pd.DatetimeIndex):
+                span = (shares.index[-1] - shares.index[0]).days / 365.25
+                if span >= 0.9:
+                    yrs = span
+            share_change = (shares.iloc[-1] / shares.iloc[0]) ** (1 / yrs) - 1
+            buyback_rate = min(max(-share_change, 0), 0.15)
 
         cap = (rev_cagr + margin_delta + buyback_rate) * 100
         return cap if cap > 0 else None
@@ -201,19 +211,27 @@ def _fallback_growth(info, ticker_obj, fwd_pe):
     return 0, None
 
 
-STEADY_GROWTH = 10.0  # %/yr: a short-term rate up to this is taken as it is, see _hold_short_term
+STEADY_GROWTH = 10.0        # %/yr: a short-term rate up to this is taken as it is, see _hold_short_term
+MAX_STAND_IN_GROWTH = 25.0  # %/yr: ceiling when no revenue growth is available to anchor a short-term rebound
 
 
-def _hold_short_term(growth, ticker_obj):
+def _hold_short_term(growth, ticker_obj, info=None):
     """The growth to use when no 5Y source is available, or when Yahoo's PEG implies a rate outside 3-150%
     (Dec 2026: AMD 2.0%, TXN 0.5%, too low to be a consensus: FMP's analysts had AMD near 40%).
 
     ``growth`` is then a 1-2 year rate (``_fallback_growth``, after both caps): fine up to STEADY_GROWTH, above it
     often a rebound (TXN: +66% this year, +28% next) that forward EPS already holds, so it is held to next fiscal
-    year's revenue growth. It stays a rough figure (against the 5Y estimate of 65 companies that have both, it is
-    typically off by a factor of 1.5), so the scan and the portal label it (``is_stand_in``)."""
+    year's revenue growth (falling back to quote ``revenueGrowth``, or ``MAX_STAND_IN_GROWTH`` when neither exists).
+    It stays a rough figure (against the 5Y estimate of 65 companies that have both, it is typically off by a factor
+    of 1.5), so the scan and the portal label it (``is_stand_in``)."""
     revenue = _fy_growth(ticker_obj, 'revenue_estimate')[1]
-    return growth if revenue is None else min(growth, max(revenue, STEADY_GROWTH))
+    if revenue is None and isinstance(info, dict):
+        rg = info.get('revenueGrowth')
+        if isinstance(rg, (int, float)) and pd.notna(rg):
+            revenue = float(rg) * 100
+    if revenue is None:
+        return min(growth, MAX_STAND_IN_GROWTH)
+    return min(growth, max(revenue, STEADY_GROWTH))
 
 
 def is_stand_in(sources):
@@ -317,7 +335,7 @@ def estimate_growth(symbol, info, ticker_obj, fwd_pe, enrich=False):
         if fund_cap and fallback_g > fund_cap * 1.5:
             fallback_g = fallback_g * 0.6 + fund_cap * 0.4
         fallback_g, capped = _cap_at_next_year(fallback_g, ticker_obj, fmp_outyears)
-        fallback_g = _hold_short_term(fallback_g, ticker_obj)
-        return fallback_g, [fallback_src] + (['fy1_cap'] if capped else [])
+        fallback_g = _hold_short_term(fallback_g, ticker_obj, info)
+        return (fallback_g if fallback_g > 3 else 0), [fallback_src] + (['fy1_cap'] if capped else [])
 
     return 0, []

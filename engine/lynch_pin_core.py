@@ -257,20 +257,21 @@ def _scenario_pegs(growth_pct, mean_peg, curr_peg, std_peg):
     """Terminal PEG for the Bull / Base / Bear ROI scenarios.
 
     Below-or-at its historical mean (the classic GARP setup): base is the
-    terminal PEG (mean, capped for growth regime), bull adds half an SD,
-    bear takes half an SD off (at most halving the base) and never sits above
-    today's PEG, so bull ≥ base ≥ bear always holds. (The old absolute 0.5
-    floor put bear above base whenever the mean PEG was under 0.5, NVDA,
-    and above today's PEG when that was under 0.5, i.e. a bear case that
-    re-rates the stock upward.)
+    terminal PEG (mean, capped for growth regime), bull adds half an SD
+    (at most +50% over base), bear takes half an SD off (at most halving
+    base) and never sits above today's PEG, so bull ≥ base ≥ bear always
+    holds. (The old absolute 0.5 floor put bear above base whenever the mean
+    PEG was under 0.5, NVDA, and above today's PEG when that was under 0.5,
+    i.e. a bear case that re-rates the stock upward.)
 
     Above its historical mean: the market is already paying more than the
     stock's own history — either a re-rating or a broken history (e.g. a
     cyclical whose trough EPS collapsed the reconstructed mean, MU). Neither
     full mean reversion nor today's multiple is a fair base, so the premium
-    over the mean fades: bull keeps all of it (today's PEG holds), base half,
-    bear a quarter, each still capped for the growth regime. At the mean the
-    three equal the ones above.
+    over the mean fades: base keeps half (capped for the growth regime),
+    bull keeps the capped current PEG or base + half an SD (at most +50%
+    over base, keeping bull continuous at the mean and above base), and bear
+    keeps half of base's premium over the capped mean.
 
     No scenario's return rises with the PEG, so a dearer stock never projects
     a higher one than a cheaper one with the same growth and history. (Base
@@ -283,9 +284,9 @@ def _scenario_pegs(growth_pct, mean_peg, curr_peg, std_peg):
     low = max(at_mean - 0.5 * std_peg, 0.5 * at_mean)
     if curr_peg > mean_peg:
         base = _terminal_peg(growth_pct, mean_peg + 0.5 * (curr_peg - mean_peg))
-        bull = max(_terminal_peg(growth_pct, curr_peg), base + 0.5 * std_peg)
+        bull = max(_terminal_peg(growth_pct, curr_peg), base + min(0.5 * std_peg, 0.5 * base))
         return bull, base, low + 0.5 * (base - at_mean)
-    return at_mean + 0.5 * std_peg, at_mean, min(curr_peg, low)
+    return at_mean + min(0.5 * std_peg, 0.5 * at_mean), at_mean, min(curr_peg, low)
 
 
 # Floor (in %) for the blended growth denominator in historical PEG
@@ -520,6 +521,10 @@ class LynchPinEngine:
                     parsed[ts.tz_localize(None).normalize()] = float(v["numerator"]) / denom
                 s = pd.Series(parsed, dtype=float).sort_index()
                 self._splits_cache = s[s > 0]
+                try:
+                    self.ticker._lynch_splits = self._splits_cache
+                except Exception:
+                    pass
                 return self._splits_cache
             except Exception:
                 pass
@@ -533,6 +538,10 @@ class LynchPinEngine:
                 if getattr(s.index, 'tz', None) is not None:
                     s.index = s.index.tz_localize(None)
             self._splits_cache = s
+            try:
+                self.ticker._lynch_splits = s
+            except Exception:
+                pass
             return s
         except Exception:
             return pd.Series(dtype=float, index=pd.DatetimeIndex([]))
@@ -558,6 +567,7 @@ class LynchPinEngine:
             "balance_sheet": pool.submit(lambda: t.balance_sheet),
             "quarterly_income_stmt": pool.submit(lambda: t.quarterly_income_stmt),
             "earnings_estimate": pool.submit(lambda: t.earnings_estimate),
+            "revenue_estimate": pool.submit(lambda: t.revenue_estimate),
             "splits": pool.submit(self._get_splits),
             "hist_5y": pool.submit(self._load_hist_5y),
         }
@@ -1011,7 +1021,8 @@ class LynchPinEngine:
             # Start all independent Yahoo/SEC fetches for stats in parallel (no-op if caller already started them
             # or on fake/mock tickers). Wait for each group right before it is read.
             self.prefetch_stats()
-            self._await_prefetch(("income_stmt", "balance_sheet", "earnings_estimate"))
+            self._await_prefetch(("income_stmt", "balance_sheet", "earnings_estimate", "revenue_estimate", "splits"))
+            self.finish_sec_prefetch()
 
             # Yahoo's PEG is paired with its own forward PE (next fiscal year): growth = forwardPE / PEG
             growth_pct = self._get_growth(yahoo_fwd_pe, self.info.get('forwardEps'), eps, enrich=enrich)
@@ -1022,7 +1033,7 @@ class LynchPinEngine:
             fwd_pe = curr_price / fwd_eps if fwd_eps and fwd_eps > 0 else yahoo_fwd_pe
 
             curr_peg = fwd_pe / growth_pct
-            self._await_prefetch(("hist_5y", "splits", "quarterly_income_stmt"))
+            self._await_prefetch(("hist_5y", "quarterly_income_stmt"))
             mean_peg, std_peg, dev_sd = self.calculate_peg_statistics(curr_peg, growth_pct)
             trend = self._trailing_eps_trend()  # after the PEG history: reads the statements it fetched
 

@@ -27,7 +27,7 @@ import time
 import numpy as np
 import pandas as pd
 
-from engine.statements import CAPEX_TAGS, OCF_TAGS, REVENUE, row, trailing_fcf
+from engine.statements import CAPEX_TAGS, OCF_TAGS, REVENUE, annual_shares, row, trailing_fcf
 
 YEARS = 5
 SCENARIOS = ("bear", "base", "bull")
@@ -166,15 +166,19 @@ def _estimate_anchors(engine, peg_proj):
         ttm_rev = _fin(info.get("totalRevenue"))
         ttm_rev_end = None
 
-    # Historical share-count CAGR from already-fetched annual income_stmt if available
+    # Historical share-count CAGR from already-fetched annual income_stmt, falling back to SEC 10-K shares
+    s_row = None
     if isinstance(inc, pd.DataFrame) and "Diluted Average Shares" in inc.index:
-        s_row = inc.loc["Diluted Average Shares"].dropna()
-        if len(s_row) >= 2:
-            s_row = s_row.sort_index()
-            s0, s1 = _fin(s_row.iloc[0]), _fin(s_row.iloc[-1])
-            yrs = (pd.Timestamp(s_row.index[-1]) - pd.Timestamp(s_row.index[0])).days / 365.25
-            if s0 and s1 and s0 > 0 and s1 > 0 and yrs >= 0.9:
-                shares_hist = _clamp(((s1 / s0) ** (1.0 / yrs) - 1.0) * 100.0, -SHARES_CLAMP, SHARES_CLAMP)
+        s = inc.loc["Diluted Average Shares"].dropna().sort_index()
+        if len(s) >= 2:
+            s_row = s
+    if s_row is None and ticker is not None:
+        s_row = annual_shares(ticker, years=5, splits=getattr(engine, "_splits_cache", None))
+    if s_row is not None and len(s_row) >= 2:
+        s0, s1 = _fin(s_row.iloc[0]), _fin(s_row.iloc[-1])
+        yrs = (pd.Timestamp(s_row.index[-1]) - pd.Timestamp(s_row.index[0])).days / 365.25
+        if s0 and s1 and s0 > 0 and s1 > 0 and yrs >= 0.9:
+            shares_hist = _clamp(((s1 / s0) ** (1.0 / yrs) - 1.0) * 100.0, -SHARES_CLAMP, SHARES_CLAMP)
 
     ntm_rev = _ntm_revenue(ticker, info, fin_currency)
     if ntm_rev is None or ntm_rev <= 0:

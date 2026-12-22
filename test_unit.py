@@ -2032,6 +2032,60 @@ class TestGrowthEstimator(unittest.TestCase):
         t.earnings_estimate = self._ee(0.06, 0.08)      # ABT-like: a steady rate is no rebound, taken as it is
         self.assertAlmostEqual(estimate_growth('X', info, t, 25.4, enrich=False)[0], 7.0, places=1)
 
+    def test_stand_in_rebound_without_revenue_estimate_and_fallback_floor(self):
+        from engine.growth_estimator import MAX_STAND_IN_GROWTH, estimate_growth
+        # Missing revenue_estimate: falls back to quote revenueGrowth (8% -> held to STEADY_GROWTH 10%, not 80%)
+        t = MagicMock(income_stmt=pd.DataFrame(), balance_sheet=pd.DataFrame(),
+                      earnings_estimate=None, revenue_estimate=None)
+        g, src = estimate_growth('RBD', {'pegRatio': None, 'earningsGrowth': 0.80, 'revenueGrowth': 0.08},
+                                 t, 20.0, enrich=False)
+        self.assertAlmostEqual(g, 10.0)
+        self.assertEqual(src, ['fallback_eg'])
+        # Missing both revenue_estimate and revenueGrowth: capped at MAX_STAND_IN_GROWTH (25%)
+        g2, _ = estimate_growth('RBD', {'pegRatio': None, 'earningsGrowth': 0.90}, t, 20.0, enrich=False)
+        self.assertAlmostEqual(g2, MAX_STAND_IN_GROWTH)
+        # Fallback blended below 3% by fundamental cap returns 0 (symmetric with 5Y path)
+        slow = self._statements([100, 101, 102], [10, 10.1, 10.2], [1000, 1000, 1000])
+        slow.earnings_estimate = slow.revenue_estimate = None
+        g3, _ = estimate_growth('SLOW', {'pegRatio': None, 'earningsGrowth': 0.035}, slow, 20.0, enrich=False)
+        self.assertEqual(g3, 0)
+
+    def test_fundamental_cap_sec_shares_fallback_and_cyclical_shares(self):
+        from engine.cyclical_roi import _estimate_anchors
+        from engine.growth_estimator import _fundamental_cap
+        from engine.statements import annual_shares
+        # Yahoo balance_sheet has no Ordinary Shares Number; SEC has diluted shares across a 10:1 split + 1.323 spin-off
+        t = self._statements([100, 110, 121], [10, 11, 12.1], [1000, 1000, 1000])
+        t.balance_sheet = pd.DataFrame()
+        t._lynch_sec_gaap = {
+            "WeightedAverageNumberOfDilutedSharesOutstanding": {"units": {"shares": [
+                {"form": "10-K", "start": "2022-01-01", "end": "2022-12-31", "filed": "2023-02-15", "val": 100.0},
+                {"form": "10-K", "start": "2023-01-01", "end": "2023-12-31", "filed": "2024-02-15", "val": 950.0},
+                {"form": "10-K", "start": "2024-01-01", "end": "2024-12-31", "filed": "2025-02-15", "val": 902.5},
+            ]}}
+        }
+        t._lynch_splits = pd.Series([10.0, 1.323], index=pd.DatetimeIndex(['2023-06-10', '2024-09-01']))
+        s = annual_shares(t, years=4)
+        self.assertAlmostEqual(s.iloc[0], 1000.0)  # 100 * 10 (spin-off 1.323 ignored)
+        self.assertAlmostEqual(s.iloc[-1], 902.5)
+        cap_sec = _fundamental_cap(t)
+        self.assertIsNotNone(cap_sec)
+        self.assertGreater(cap_sec, 14.0)  # ~10% rev CAGR + ~5% SEC buyback rate
+        # Cyclical anchor also recovers shares_hist (~ -5%/yr) when Yahoo income_stmt lacks Diluted Average Shares
+        t.quarterly_income_stmt = pd.DataFrame()
+        t.revenue_estimate = None
+        eng = MagicMock(info={"currency": "USD", "financialCurrency": "USD", "sharesOutstanding": 900.0,
+                              "profitMargins": 0.1}, ticker=t, _splits_cache=t._lynch_splits)
+        anc = _estimate_anchors(eng, {"base_eps": 0.012, "price": 1.0})
+        self.assertAlmostEqual(anc["shares_hist"], -5.0, places=0)
+        # Fallback to instant CommonStockSharesOutstanding when diluted shares tag is absent
+        t2 = MagicMock(_lynch_sec_gaap={"CommonStockSharesOutstanding": {"units": {"shares": [
+            {"form": "10-K", "end": "2023-12-31", "filed": "2024-02-15", "val": 500.0},
+            {"form": "10-K", "end": "2024-12-31", "filed": "2025-02-15", "val": 475.0},
+        ]}}}, _lynch_splits=None)
+        s2 = annual_shares(t2, years=4)
+        self.assertEqual(list(s2.values), [500.0, 475.0])
+
     def test_fundamental_cap_under_yahoos_new_revenue_name(self):
         from engine.growth_estimator import _fundamental_cap
         t = self._statements([100, 120, 144], [10, 13, 17], [1000, 1000], ['2022-01-01', '2024-01-01'])
@@ -2110,10 +2164,15 @@ class TestLynchPinCore(unittest.TestCase):
         bull, base, bear = _scenario_pegs(44.7, 1.46, 1.61, 0.44)
         self.assertAlmostEqual(base, _terminal_peg(44.7, 1.61))
         self.assertTrue(bull > base > bear > 0)
-        # Huge SD: bear stays above 0
+        # Huge SD: bear stays above 0 and bull SD bump is capped symmetrically at +50% over base
         bull, base, bear = _scenario_pegs(15, 1.0, 1.2, 5.0)
         self.assertAlmostEqual(base, 1.1)
         self.assertAlmostEqual(bear, 0.55)
+        self.assertAlmostEqual(bull, 1.65)
+        bull_b, base_b, bear_b = _scenario_pegs(15, 1.0, 0.8, 5.0)
+        self.assertAlmostEqual(base_b, 1.0)
+        self.assertAlmostEqual(bull_b, 1.5)
+        self.assertAlmostEqual(bear_b, 0.5)
 
     def test_scenario_return_never_rises_with_the_price(self):
         from engine.lynch_pin_core import _scenario_pegs

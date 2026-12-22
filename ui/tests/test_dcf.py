@@ -282,3 +282,26 @@ def test_build_with_cyclical_projection_exports_presets_and_reproduces_roi():
         r = dcf.project(d["anchors"], d["scenarios"][name])
         assert r["ret_pe"] == pytest.approx(roi[name], abs=1e-3)
         assert r["net_margin"] == pytest.approx(d["scenarios"][name]["net_margin"], abs=1e-4)
+
+
+def test_build_recovers_ttm_fcf_from_sec_when_yahoo_quarter_missing():
+    e = FakeEngine()
+    # Drop one quarter of Yahoo's quarterly cashflow (AMZN June 2026 gap): _ttm() returns None
+    e.ticker.quarterly_cashflow = e.ticker.quarterly_cashflow.drop(columns=[ts("2026-06-30")])
+    # Attach SEC 10-Q/10-K cash flows ending 2026-09-30 (FY26 10-K + Q1 FY27 - Q1 FY26 -> 120B - 30B = 90B)
+    e.ticker._lynch_sec_gaap = {
+        "NetCashProvidedByUsedInOperatingActivities": {"units": {"USD": [
+            {"form": "10-K", "start": "2025-07-01", "end": "2026-06-30", "filed": "2026-07-30", "val": 115e9},
+            {"form": "10-Q", "start": "2025-07-01", "end": "2025-09-30", "filed": "2025-10-30", "val": 25e9},
+            {"form": "10-Q", "start": "2026-07-01", "end": "2026-09-30", "filed": "2026-10-30", "val": 30e9},
+        ]}},
+        "PaymentsToAcquirePropertyPlantAndEquipment": {"units": {"USD": [
+            {"form": "10-K", "start": "2025-07-01", "end": "2026-06-30", "filed": "2026-07-30", "val": 28e9},
+            {"form": "10-Q", "start": "2025-07-01", "end": "2025-09-30", "filed": "2025-10-30", "val": 6e9},
+            {"form": "10-Q", "start": "2026-07-01", "end": "2026-09-30", "filed": "2026-10-30", "val": 8e9},
+        ]}},
+    }
+    d = dcf.build(e, data_for(), today=dt.date(2026, 12, 1))
+    ttm = d["history"][-1]
+    assert ttm["label"] == "TTM" and ttm["fcf"] == 90e9
+    assert d["anchors"]["fcfm0"] == pytest.approx(90e9 / ttm["revenue"], abs=1e-6)

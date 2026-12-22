@@ -183,6 +183,10 @@ def _history(engine, info, same_currency):
         val = {k: (v[1] if v and abs((v[0] - end).days) <= MATCH_DAYS else None) for k, v in q.items()}
         if val["fcf"] is None and val["ocf"] is not None and val["capex"] is not None:
             val["fcf"] = val["ocf"] + val["capex"]
+        if val["fcf"] is None:
+            from engine.statements import trailing_fcf
+            fin_currency = info.get("financialCurrency") or info.get("currency")
+            val["fcf"] = trailing_fcf(t, newest=False, currency=fin_currency, as_of=end)
         # Per share: the quarters' own figures, else today's share count. Not Yahoo's trailingEps: it can be a
         # quarter newer than the quarterly statements (NVDA, Nov 2026: 9.56 against the statements' 7.9)
         qsh = _rows(qinc, "Diluted Average Shares")

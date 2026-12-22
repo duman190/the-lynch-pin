@@ -23,9 +23,14 @@ CAPEX_TAGS = (
     "PaymentsToAcquireProductiveAssets",
     "PaymentsToAcquirePropertyPlantAndEquipmentAndIntangibleAssets",
 )
+SHARES_TAGS = (
+    "WeightedAverageNumberOfDilutedSharesOutstanding",
+    "CommonStockSharesOutstanding",
+)
 
 
 _SEC_FORMS = frozenset(("10-Q", "10-K", "10-Q/A", "10-K/A"))
+_SEC_ANNUAL_FORMS = frozenset(("10-K", "10-K/A"))
 
 
 def row(df, *names):
@@ -142,4 +147,65 @@ def trailing_fcf(ticker, newest=True, currency=None, as_of=None):
             return float(years.iloc[0]) if len(years) else None
         return float(years.iloc[0]) if len(years) and years.index[0] >= current else None
     except Exception:  # Yahoo unreachable, or a statement in a shape never seen: no figure beats a wrong one
+        return None
+
+
+def annual_shares(ticker, years=5, splits=None):
+    """Split-adjusted annual share count Series (oldest first, last ``years`` fiscal years) from SEC 10-K/10-K/A
+    filings left on ``ticker._lynch_sec_gaap``, or None when fewer than 2 fiscal years exist.
+
+    Used when Yahoo omits 'Diluted Average Shares' / 'Ordinary Shares Number' (dropped Dec 2026). Pre-split
+    filings are multiplied by real splits (r >= 1.5 or r <= 1/1.5; spin-offs excluded) strictly after the filing
+    date, putting all years on today's share basis without firing any network request."""
+    try:
+        gaap = _stmt(ticker, '_lynch_sec_gaap')
+        if not isinstance(gaap, dict):
+            return None
+        sp = splits if isinstance(splits, pd.Series) else _stmt(ticker, '_lynch_splits')
+        real = ([(d, r) for d, r in sp.items() if r >= 1.5 or r <= 1 / 1.5]
+                if isinstance(sp, pd.Series) and not sp.empty else [])
+
+        def _adjust(seen):
+            out = {}
+            for end, (val, filed) in sorted(seen.items())[-years:]:
+                f, ft = 1.0, pd.Timestamp(filed)
+                for d, r in real:
+                    if d > ft:
+                        f *= r
+                out[end] = val * f
+            return pd.Series(out, dtype=float).sort_index() if len(out) >= 2 else None
+
+        # Primary: fiscal-year diluted weighted-average shares (duration 335-390d)
+        entries = (((gaap.get(SHARES_TAGS[0]) or {}).get('units') or {}).get('shares')) or []
+        seen = {}
+        for e in entries:
+            if (e.get('form') not in _SEC_ANNUAL_FORMS or not e.get('start') or not e.get('end')
+                    or not e.get('filed') or e.get('val') is None):
+                continue
+            val = float(e['val'])
+            if val <= 0:
+                continue
+            start, end = pd.Timestamp(e['start']), pd.Timestamp(e['end'])
+            if 335 <= (end - start).days <= 390:
+                if end not in seen or e['filed'] > seen[end][1]:
+                    seen[end] = (val, e['filed'])
+        res = _adjust(seen)
+        if res is not None:
+            return res
+
+        # Fallback: balance-sheet shares outstanding (instant fact, latest filing per calendar year)
+        entries = (((gaap.get(SHARES_TAGS[1]) or {}).get('units') or {}).get('shares')) or []
+        by_yr = {}  # yr -> (end, val, filed)
+        for e in entries:
+            if e.get('form') not in _SEC_ANNUAL_FORMS or not e.get('end') or not e.get('filed') or e.get('val') is None:
+                continue
+            val = float(e['val'])
+            if val <= 0:
+                continue
+            end = pd.Timestamp(e['end'])
+            prev = by_yr.get(end.year)
+            if prev is None or e['filed'] > prev[2]:
+                by_yr[end.year] = (end, val, e['filed'])
+        return _adjust({end: (val, filed) for end, val, filed in by_yr.values()})
+    except Exception:
         return None
