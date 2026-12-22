@@ -163,7 +163,7 @@ class LynchPinVisualizer:
                          f"PEG {row['PEG']:.2f}", f"{row['Dev_SD']:+.1f} SD"))
         has_drops = any(drop is not None for _, _, drop, _, _ in bars)
 
-        sky_blue, orange, grey, red = '#5D9CEC', '#D97B29', '#444444', '#FF4B2B'
+        sky_blue, grey, red = '#5D9CEC', '#444444', '#FF4B2B'
         white, background = '#FFFFFF', '#121212'
         fig, ax = plt.subplots(figsize=(12, 7.6))
         ax.set_facecolor(background)
@@ -178,7 +178,7 @@ class LynchPinVisualizer:
         def draw_bar(x, value, color, badge):
             """A rounded bar from 0 to ``value`` with its number at the end and the badge inside, or past the
             number when the bar is too short to hold it."""
-            up = color != orange
+            up = color != red
             height = max(value, 0) if up else -value  # a negative ROI is only its number: down is the drop
             if height > span * 0.002:
                 ax.add_patch(FancyBboxPatch(
@@ -199,7 +199,7 @@ class LynchPinVisualizer:
         for x, (_, roi, drop, peg, dev) in enumerate(bars):
             draw_bar(x, roi, sky_blue if x else grey, peg)
             if drop is not None:
-                draw_bar(x, drop, orange, dev)
+                draw_bar(x, drop, red, dev)
 
         right = len(bars) - 0.5
         ax.axhline(0, color=white, lw=2.2, zorder=4)
@@ -222,7 +222,7 @@ class LynchPinVisualizer:
         # ROI is a yearly rate, the drop a total: the legend says which is which
         legend = [(sky_blue, 'Projected ROI, % per year (base case)'), (grey, 'Index return, % per year')]
         if has_drops:
-            legend.append((orange, 'Below all-time high, % today'))
+            legend.append((red, 'Below all-time high, % today'))
             fig.text(0.98, 0.014, "SD: how far today's PEG is from the stock's own 5Y mean", fontsize=10.5,
                      color='#9A9A9A', ha='right')
         fig.legend(handles=[Patch(facecolor=c, edgecolor=white, label=text) for c, text in legend],
