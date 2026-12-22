@@ -153,6 +153,36 @@ def volume_profile(df, bins=30):
 #      of beta component + alpha continuation).
 # ═══════════════════════════════════════════════════════════════════════════════
 
+def relative_strength_series(ticker_close, index_close, window=14):
+    """What relative_strength_at() reads, over a whole history (two closes on the same dates). Every value looks
+    back only, so bar i of a long history equals the last bar of a history that ends at i."""
+    def _rsi(series, period):
+        delta = series.diff()
+        gain = delta.where(delta > 0, 0.0).rolling(period).mean()
+        loss = (-delta.where(delta < 0, 0.0)).rolling(period).mean()
+        rs = gain / loss.replace(0, np.nan)
+        return (100 - (100 / (1 + rs))).to_numpy()
+
+    # RS Ratio: normalized cumulative performance
+    ratio = ((ticker_close / ticker_close.iloc[0]) / (index_close / index_close.iloc[0])).to_numpy()
+    return _rsi(ticker_close, window), _rsi(index_close, window), ratio, np.flatnonzero(~np.isnan(ratio))
+
+
+def relative_strength_at(series, i):
+    """relative_strength() as of bar ``i`` of relative_strength_series()."""
+    ticker_rsi, index_rsi, ratio, known = series
+    n = np.searchsorted(known, i, side="right")  # bars up to i that have a ratio
+    rs_now = ratio[known[n - 1]] if n > 0 else 1.0
+    rs_5d_ago = ratio[known[n - 6]] if n > 5 else rs_now
+    return {
+        "rsi_spread": round(ticker_rsi[i] - index_rsi[i], 1),
+        "rs_ratio": round(rs_now, 4),
+        "rs_momentum": round(rs_now - rs_5d_ago, 4),
+        "ticker_rsi": round(ticker_rsi[i], 1),
+        "index_rsi": round(index_rsi[i], 1),
+    }
+
+
 def relative_strength(ticker_close, index_close, window=14):
     """Compute RSI-based relative strength spread and ratio.
 
@@ -167,31 +197,7 @@ def relative_strength(ticker_close, index_close, window=14):
           - rs_ratio: Ticker cumulative return / Index cumulative return.
           - rs_momentum: 5-day change in RS ratio (rising = strengthening).
     """
-    def _rsi(series, period):
-        delta = series.diff()
-        gain = delta.where(delta > 0, 0.0).rolling(period).mean()
-        loss = (-delta.where(delta < 0, 0.0)).rolling(period).mean()
-        rs = gain / loss.replace(0, np.nan)
-        return 100 - (100 / (1 + rs))
-
-    rsi_ticker = _rsi(ticker_close, window).iloc[-1]
-    rsi_index = _rsi(index_close, window).iloc[-1]
-
-    # RS Ratio: normalized cumulative performance
-    ticker_ret = ticker_close / ticker_close.iloc[0]
-    index_ret = index_close / index_close.iloc[0]
-    rs_ratio = (ticker_ret / index_ret).dropna()
-
-    rs_now = rs_ratio.iloc[-1] if len(rs_ratio) > 0 else 1.0
-    rs_5d_ago = rs_ratio.iloc[-6] if len(rs_ratio) > 5 else rs_now
-
-    return {
-        "rsi_spread": round(rsi_ticker - rsi_index, 1),
-        "rs_ratio": round(rs_now, 4),
-        "rs_momentum": round(rs_now - rs_5d_ago, 4),
-        "ticker_rsi": round(rsi_ticker, 1),
-        "index_rsi": round(rsi_index, 1),
-    }
+    return relative_strength_at(relative_strength_series(ticker_close, index_close, window), len(ticker_close) - 1)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

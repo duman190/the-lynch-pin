@@ -22,35 +22,36 @@ warnings.filterwarnings("ignore", category=UserWarning)
 from experimental.quant_engine import (
     expected_move,
     volume_profile,
-    relative_strength,
+    relative_strength_at,
+    relative_strength_series,
     move_probability,
     order_flow_proxy,
     find_levels,
 )
 
 
-def _intraday_flow(intraday_hist, scan_date):
-    """Compute intraday order flow from pre-fetched 5-min bars.
+def _bars_by_day(intraday_hist):
+    """{date: that day's bars} of pre-fetched intraday bars, split once instead of searched for every scan day."""
+    if intraday_hist is None or intraday_hist.empty:
+        return {}
+    return dict(iter(intraday_hist.groupby(intraday_hist.index.date)))
+
+
+def _intraday_flow(day_bars):
+    """Compute intraday order flow from one day's pre-fetched 5-min bars.
 
     yfinance provides ~60 days of 5m bars (78 bars/day).
     This is 78x more granular than daily CLV — captures real intraday
     buying/selling pressure, VWAP deviation, and volume acceleration.
 
     Args:
-        intraday_hist: Pre-fetched DataFrame of 5-min bars (tz-naive index).
-        scan_date: Date string (YYYY-MM-DD) to extract.
+        day_bars: DataFrame of the day's 5-min bars (_bars_by_day), or None.
 
     Returns:
         dict with intraday flow metrics, or None.
     """
     try:
-        if intraday_hist is None or intraday_hist.empty:
-            return None
-
-        target_date = pd.Timestamp(scan_date).date()
-        day_bars = intraday_hist[intraday_hist.index.date == target_date]
-
-        if len(day_bars) < 10:
+        if day_bars is None or len(day_bars) < 10:
             return None
 
         # --- Intraday CLV at 5-min resolution ---
@@ -218,14 +219,21 @@ def _vwap_position(hist, lookback=20):
     return 0
 
 
-def _trend_filter(close):
-    """Determine macro trend from price vs SMA50/SMA200."""
-    if len(close) < 200:
-        sma = close.rolling(50).mean().iloc[-1] if len(close) >= 50 else close.mean()
-        return "UP" if close.iloc[-1] > sma else "DOWN"
-    sma200 = close.rolling(200).mean().iloc[-1]
-    sma50 = close.rolling(50).mean().iloc[-1]
-    price = close.iloc[-1]
+# The trend and mean-reversion signals come in two halves: the trailing series over a whole history, and the
+# signal at one bar of them. A backtest computes the series once and reads every scan day from them; each window
+# looks back only, so bar i holds exactly what a history that ends at i gives (no look-ahead).
+
+def _trend_series(close):
+    return close, close.rolling(50).mean().to_numpy(), close.rolling(200).mean().to_numpy()
+
+
+def _trend_at(series, i):
+    close, sma50s, sma200s = series
+    price = close.iloc[i]
+    if i + 1 < 200:
+        sma = sma50s[i] if i + 1 >= 50 else close.iloc[:i + 1].mean()
+        return "UP" if price > sma else "DOWN"
+    sma50, sma200 = sma50s[i], sma200s[i]
     if price > sma50 > sma200:
         return "UP"
     elif price < sma200:
@@ -233,7 +241,21 @@ def _trend_filter(close):
     return "FLAT"
 
 
-def _mean_reversion_signal(close, window=5):
+def _trend_filter(close):
+    """Determine macro trend from price vs SMA50/SMA200."""
+    return _trend_at(_trend_series(close), len(close) - 1)
+
+
+def _reversion_series(close):
+    delta = close.diff()
+    gain = delta.where(delta > 0, 0.0).rolling(3).mean()
+    loss = (-delta.where(delta < 0, 0.0)).rolling(3).mean()
+    rs = gain / loss.replace(0, np.nan)
+    rsi3 = 100 - (100 / (1 + rs))
+    return tuple(s.to_numpy() for s in (close, close.rolling(20).mean(), close.rolling(20).std(), rsi3))
+
+
+def _reversion_at(series, i):
     """Short-term mean reversion: Bollinger %B on fast window.
 
     WHY: High-beta stocks (TSLA) mean-revert on 3-5 day timeframes.
@@ -242,27 +264,13 @@ def _mean_reversion_signal(close, window=5):
     Returns:
         score: +2 (oversold bounce expected), -2 (overbought fade expected), 0 (neutral)
     """
-    if len(close) < 20:
+    if i + 1 < 20:
         return 0
-    sma = close.rolling(20).mean()
-    std = close.rolling(20).std()
-    price = close.iloc[-1]
-    upper = (sma + 2 * std).iloc[-1]
-    lower = (sma - 2 * std).iloc[-1]
-
-    if std.iloc[-1] == 0:
+    price, sma, std, rsi3 = (s[i] for s in series)  # the 3-day RSI is checked for extreme readings too
+    if std == 0:
         return 0
-
-    pct_b = (price - lower.item() if hasattr(lower, 'item') else price - lower) / \
-            ((upper.item() if hasattr(upper, 'item') else upper) -
-             (lower.item() if hasattr(lower, 'item') else lower))
-
-    # Also check 3-day RSI for extreme readings
-    delta = close.diff()
-    gain = delta.where(delta > 0, 0.0).rolling(3).mean()
-    loss = (-delta.where(delta < 0, 0.0)).rolling(3).mean()
-    rs = gain / loss.replace(0, np.nan)
-    rsi3 = (100 - (100 / (1 + rs))).iloc[-1]
+    upper, lower = sma + 2 * std, sma - 2 * std
+    pct_b = (price - lower) / (upper - lower)
 
     # Oversold: %B < 0.1 or RSI3 < 15 -> expect bounce
     if pct_b < 0.1 or rsi3 < 15:
@@ -273,8 +281,28 @@ def _mean_reversion_signal(close, window=5):
     return 0
 
 
-def _run_single_scan(ticker_hist, idx_hist, scan_idx, lookback=120, ticker_hist_obj=None):
+def _mean_reversion_signal(close, window=5):
+    """_reversion_at() the last bar of ``close``."""
+    return _reversion_at(_reversion_series(close), len(close) - 1)
+
+
+def _scan_series(ticker_hist, idx_hist):
+    """The trailing series _run_single_scan() reads, for a whole history."""
+    close = ticker_hist['Close']
+    common = ticker_hist.index.intersection(idx_hist.index)
+    return {
+        "trend": _trend_series(close),
+        "reversion": _reversion_series(close),
+        "common": common,  # the dates of "rs"
+        "rs": relative_strength_series(close.loc[common], idx_hist.loc[common, 'Close']) if len(common) > 20 else None,
+    }
+
+
+def _run_single_scan(ticker_hist, idx_hist, scan_idx, lookback=120, day_bars=None, series=None):
     """Run scan using only historical data up to scan_idx.
+
+    A loop over many days passes ``series`` (_scan_series of the same two histories) and ``day_bars``
+    (_bars_by_day), so neither is worked out again for every day.
 
     v4 improvements over v3:
     - Regime detection: only trust trend signals in TRENDING regime
@@ -296,14 +324,14 @@ def _run_single_scan(ticker_hist, idx_hist, scan_idx, lookback=120, ticker_hist_
     # Volume profile
     vp = volume_profile(hist.tail(60))
 
-    # Relative strength
-    common = hist.index.intersection(idx_h.index)
-    rs = None
-    if len(common) > 20:
-        rs = relative_strength(hist.loc[common, 'Close'], idx_h.loc[common, 'Close'])
+    # Relative strength, on the dates up to this one that both have
+    if series is None:
+        series = _scan_series(hist, idx_h)
+    n_common = series["common"].searchsorted(hist.index[-1], side="right")
+    rs = relative_strength_at(series["rs"], n_common - 1) if n_common > 20 else None
 
     # Order flow: try intraday (hourly) first, fall back to daily CLV
-    flow = _intraday_flow(ticker_hist_obj, hist.index[-1].strftime("%Y-%m-%d")) if ticker_hist_obj is not None else None
+    flow = _intraday_flow(day_bars.get(hist.index[-1].date())) if day_bars else None
     if not flow:
         flow = order_flow_proxy(hist, lookback=20)
 
@@ -311,8 +339,8 @@ def _run_single_scan(ticker_hist, idx_hist, scan_idx, lookback=120, ticker_hist_
     levels = find_levels(hist.tail(lookback))
 
     # === SIGNALS ===
-    trend = _trend_filter(hist['Close'])
-    mr_signal = _mean_reversion_signal(hist['Close'])
+    trend = _trend_at(series["trend"], scan_idx)
+    mr_signal = _reversion_at(series["reversion"], scan_idx)
     regime, efficiency = _regime_detector(hist['Close'])
     vwap_score = _vwap_position(hist)
 
@@ -466,9 +494,12 @@ def backtest(ticker_symbol, index_symbol="QQQ", days=60, horizon=5, only_bias=No
     test_start_idx = len(ticker_hist) - days - horizon
     test_end_idx = len(ticker_hist) - horizon
 
+    series = _scan_series(ticker_hist, idx_hist)
+    day_bars = _bars_by_day(intraday_hist)
+
     results = []
     for i in range(test_start_idx, test_end_idx):
-        scan = _run_single_scan(ticker_hist, idx_hist, i, ticker_hist_obj=intraday_hist)
+        scan = _run_single_scan(ticker_hist, idx_hist, i, day_bars=day_bars, series=series)
         if scan is None:
             continue
 

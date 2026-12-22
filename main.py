@@ -1,7 +1,10 @@
+import os
+# Before anything imports scipy: its OpenBLAS otherwise starts a thread per core for the edge backtest's tiny KDE
+# solves (13x the CPU, twice the time, same numbers). ui/workers.py does this for the portal; a value set by hand wins.
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 import argparse
 import math
 import pandas as pd
-import os
 import re
 import shutil
 import sys
