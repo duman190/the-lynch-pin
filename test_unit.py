@@ -1591,7 +1591,18 @@ class TestDropFromHigh(unittest.TestCase):
             fig = plt.gcf()
             ax = fig.axes[0]
             texts = [t.get_text() for t in ax.texts + fig.texts]
-            bars = [(round(b.get_y()), round(b.get_height())) for b in ax.patches]
+            filled = [b for b in ax.patches if b.get_facecolor()[3] > 0]  # the rest are the halos around them
+            bars = [(round(b.get_y()), round(b.get_height())) for b in filled]
+            self.assertEqual(len(ax.patches) - len(filled), 2 * len(filled))
+            # Every bar is lit over its last 30%, brightest at its end: the top of an ROI bar, the bottom of a drop
+            self.assertEqual(len(ax.images), len(filled))
+            for bar, light in zip(filled, ax.images):
+                (y0, y1), alpha = light.get_extent()[2:], light.get_array()[:, 0, 3]
+                up = bar.get_y() >= 0
+                self.assertAlmostEqual(y1 if up else y0, bar.get_y() + (bar.get_height() if up else 0), places=6)
+                self.assertAlmostEqual(y1 - y0, 0.3 * bar.get_height(), places=6)
+                self.assertEqual(int(alpha.argmax()), len(alpha) - 1 if up else 0)
+                self.assertIsNotNone(light.get_clip_path())
             ylim = ax.get_ylim()
             badge_ys = [t.get_position()[1] for t in ax.texts if t.get_text().endswith(('SD', '0.91'))]
             plt.close(fig)
@@ -1776,13 +1787,12 @@ class TestSellOffRanking(unittest.TestCase):
         x, _, _, sell_off = self._scan(-12.4, extra_argv=('--top', '3'), fmp_key='test-key')
         self.assertEqual(order(x), ['INTU', 'ADBE', 'NVDA'])
         self.assertEqual(sell_off, -12.0)
-        # Normal mode: no correction banner, sell_off=None passed to chart
+        # Normal mode: no correction banner, and the chart has the ROI bars alone (no drops)
         x, threads, drops, sell_off = self._scan(-6.1)
         self.assertNotIn("📉", x + threads)
         self.assertEqual(order(x), ['INTU', 'XEL', 'NVDA', 'ADBE', 'COST'])
         self.assertEqual(order(threads), order(x))
-        self.assertEqual(drops, dict(self.DROPS, QQQ=-12.0))
-        self.assertIsNone(sell_off)
+        self.assertEqual((drops, sell_off), ({}, None))
 
 
 class TestMainRefusesPartialScans(unittest.TestCase):

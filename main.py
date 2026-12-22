@@ -562,8 +562,9 @@ def main():
             # Weight donut + weighted stats replaces the index benchmark bar chart
             comparison_img = viz.plot_portfolio(weights, portfolio_metrics)
         else:
-            comparison_img = viz.plot_comparative_benchmark(df, "spy" if args.weekly else args.src, drops,
-                                                            sell_off=sell_off)
+            # The drops are part of the chart only in correction mode, where they are half of the ranking
+            comparison_img = viz.plot_comparative_benchmark(df, "spy" if args.weekly else args.src,
+                                                            drops if sell_off is not None else {}, sell_off=sell_off)
 
         for _, row in df.iterrows():
             sym = row['Ticker'].replace('*', '')

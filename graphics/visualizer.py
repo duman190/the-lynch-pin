@@ -150,7 +150,8 @@ class LynchPinVisualizer:
     def plot_comparative_benchmark(self, df, source_name, drops=None, sell_off=None):
         """The scan's first chart: each pick's projected 5Y ROI going up, next to the index's own 5Y return, and
         how far it is below its all-time high going down (``drops``, {symbol: %}, price_high.drops_from_high; a
-        symbol without one gets no lower bar). The badges carry the PEG, and its distance from its own mean.
+        symbol without one gets no lower bar, and main.py sends them only in correction mode). The badges carry the PEG, and its distance from its own mean.
+        Each bar glows: a halo around it, and white light towards its end (the lower end on a drop).
         When ``sell_off`` is set (correction mode: index 10%+ below its high), the title and footer note the
         50/50 ranking by PEG SD and drop from ATH."""
         drops = drops or {}
@@ -179,17 +180,30 @@ class LynchPinVisualizer:
         aspect = span / 9                  # makes the corners round: y runs over far more units than x
         y_top, y_bot = top + span * 0.075, (low - span * 0.075 if has_drops else 0.0)
 
+        shine = np.ones((64, 1, 4))        # white, its opacity rising from 0 to 0.6 along the bar
+        shine[:, 0, 3] = 0.6 * np.linspace(0, 1, 64) ** 2.4
+
         def draw_bar(x, value, color, badge):
             """A rounded bar from 0 to ``value`` with its number at the end and the badge inside, or past the
             number when the bar is too short to hold it."""
             nonlocal y_top, y_bot
             up = color != red
             height = max(value, 0) if up else -value  # a negative ROI is only its number: down is the drop
+            glow = sky_blue if up else red            # the index's grey bar glows blue as well
             if height > span * 0.002:
-                ax.add_patch(FancyBboxPatch(
-                    (x - bar_width / 2, min(0, value)), bar_width, height, mutation_aspect=aspect,
-                    boxstyle=f'round,pad=0,rounding_size={min(corner, height / (2.1 * aspect))}',
-                    facecolor=color, edgecolor=white, linewidth=2, alpha=0.93, zorder=2))
+                shape = dict(xy=(x - bar_width / 2, min(0, value)), width=bar_width, height=height,
+                             mutation_aspect=aspect,
+                             boxstyle=f'round,pad=0,rounding_size={min(corner, height / (2.1 * aspect))}')
+                for width, alpha in ((13, 0.10), (8, 0.16)):  # a soft halo around the bar
+                    ax.add_patch(FancyBboxPatch(**shape, facecolor='none', edgecolor=glow, linewidth=width,
+                                                alpha=alpha, zorder=1))
+                bar = ax.add_patch(FancyBboxPatch(**shape, facecolor=color, edgecolor=white, linewidth=2,
+                                                  alpha=0.93, zorder=2))
+                # White light over the last 30% of the bar, brightest at its end
+                light = ax.imshow(shine if up else shine[::-1], aspect='auto', origin='lower', zorder=3,
+                                  interpolation='bilinear',
+                                  extent=(x - bar_width / 2, x + bar_width / 2, *sorted((value * 0.7, value))))
+                light.set_clip_path(bar)
             sign = 1 if up else -1
             end = max(value, 0) if up else value
             ax.text(x, end + sign * label_gap, f'{value:.1f}%' if up else f'{round(value)}%', ha='center',
@@ -200,7 +214,9 @@ class LynchPinVisualizer:
                 by = end * 0.45 if inside else end + sign * (span * 0.05 + badge_height * 0.6)
                 ax.text(x, by, badge,
                         ha='center', va='center', color=white, fontsize=9.5, fontweight='black', zorder=10,
-                        bbox=dict(facecolor=background, edgecolor=white, boxstyle='round,pad=0.38', linewidth=1.6))
+                        bbox=dict(facecolor=background, edgecolor=white, boxstyle='round,pad=0.38', linewidth=1.6,
+                                  path_effects=[withStroke(linewidth=9, foreground=glow,  # fainter on the dark
+                                                           alpha=0.45 if inside else 0.18)]))
                 if not inside:  # keep outside badges inside the plot frame
                     if up:
                         y_top = max(y_top, by + badge_height * 0.75)
