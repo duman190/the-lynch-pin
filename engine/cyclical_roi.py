@@ -15,11 +15,14 @@ A smooth cycle weight ``w_cyc = cyclicality * stretch`` in ``[0, 1]`` blends eac
 
 Guardrails (``w_cyc = 0``):
 * Financials & Real Estate sectors (bank / insurer / REIT cash flows are not industrial FCF/margins).
-* Fewer than 6 overlapping fiscal years (young IPOs, foreign 20-F ADRs without US-GAAP history).
+* Fewer than 6 overlapping fiscal years (young IPOs, foreign 20-F ADRs without US-GAAP history): labelled
+  ``short_history``, unless ``product_market`` lists the company with others that sell the same product (SNDK: memory
+  chips). Their cycle then stands in for its own.
 * Margin drops are measured ONLY on Operating Margin AFTER a profitable peak (so one-off GAAP tax hits
   like MSFT FY2018 TCJA and young IPOs scaling out of early losses like PLTR are never misclassified).
 
-Zero extra HTTP calls: reads only the SEC ``companyfacts`` JSON and Yahoo quote/statements already in RAM.
+Zero extra HTTP calls: reads only the SEC ``companyfacts`` JSON and Yahoo quote/statements already in RAM (except for
+the few companies that need their product market: one SEC download per other member, kept for a day).
 """
 import math
 import time
@@ -30,6 +33,7 @@ import pandas as pd
 from engine.statements import CAPEX_TAGS, OCF_TAGS, REVENUE, annual_shares, row, trailing_fcf
 
 YEARS = 5
+MIN_YEARS = 6  # fiscal years of history that a cycle can be read from
 SCENARIOS = ("bear", "base", "bull")
 WEIGHTS = {"bear": 0.25, "base": 0.50, "bull": 0.25}
 DESIRED_HURDLE = 9.0
@@ -51,7 +55,8 @@ _OI_TAGS = (
     "OperatingIncomeLoss",
     "IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest",
 )
-_NI_TAGS = ("NetIncomeLoss", "ProfitLoss")
+_NI_TAGS = ("NetIncomeLoss", "ProfitLoss",
+            "NetIncomeLossAvailableToCommonStockholdersBasic")  # the only one BKNG and PAYX file in some years
 
 
 def _clamp(x, lo, hi):
@@ -234,8 +239,57 @@ def _fcf_margin_now(engine, ttm_rev, ttm_rev_end=None):
     return fcf / ttm_rev if fcf is not None else None
 
 
-def compute_cycle_profile(facts_gaap, info, ntm_rev, ntm_margin, ticker=None):
-    """Compute continuous ``w_cyc = cyclicality * stretch`` in [0, 1] + 10Y trend/margin anchors."""
+def _stretch(ntm_margin, m_med, rev_vs_trend):
+    """0-1: how far next year's margin and revenue are from normal."""
+    m_stretch = abs(ntm_margin - m_med) / max(0.04, 0.35 * max(0.05, abs(m_med)))
+    r_stretch = abs(math.log(max(0.1, rev_vs_trend))) / 0.45
+    return _clamp(max(m_stretch, r_stretch), 0.0, 1.0)
+
+
+def _phase(ntm_margin, m_med, rev_vs_trend):
+    return ("peak" if (ntm_margin > m_med + 0.03 or rev_vs_trend > 1.25)
+            else "trough" if (ntm_margin < m_med - 0.03 or rev_vs_trend < 0.85)
+            else "mid")
+
+
+def _market_profile(market, revs, ntm_rev, ntm_margin, n_yrs):
+    """The cycle profile of a company too young for its own, from its product market (``product_market.market_cycle``),
+    or None when that market is not cyclical or the company sits at its normal level.
+
+    Its normal revenue is the median of its own years, each divided by how far the market stood from trend that year
+    and grown at the market's rate to now (SNDK: 6-7B in the 2023-24 glut and 20B in the boom both say about 10B)."""
+    index, g = market["index"], market["sec_rev_g"]
+    level = [v / index[y] * (1.0 + g) ** (max(revs) + 1 - y) for y, v in revs.items() if v > 0 and index.get(y)]
+    if not level:
+        return None
+    trend = float(np.median(level))
+    m_med, cyclicality, over = market["m_10y"], market["cyclicality"], ntm_rev / trend
+    stretch = _stretch(ntm_margin, m_med, over)
+    w_cyc = round(_clamp(cyclicality * stretch, 0.0, 1.0), 2)
+    if cyclicality < 0.25 or w_cyc < 0.10:
+        return None
+    return {
+        "w_cyc": w_cyc,
+        "cyclicality": round(cyclicality, 2),
+        "stretch": round(stretch, 2),
+        "regime": "cyclical" if cyclicality >= 0.50 else "semi_cyclical",
+        "phase": _phase(ntm_margin, m_med, over),
+        "n_yrs": n_yrs,
+        "m_10y": round(m_med, 4),
+        "m_ntm": round(ntm_margin, 4),
+        "rev_vs_trend": round(over, 2),
+        "sec_rev_g": round(g, 4),
+        "rev_trend_now": trend,
+        "fcf_med": round(market["fcf_med"], 4) if market["fcf_med"] is not None else None,
+        "rel_op_drop": None,
+        "market": market["name"],
+        "market_peers": market["peers"],
+    }
+
+
+def compute_cycle_profile(facts_gaap, info, ntm_rev, ntm_margin, ticker=None, symbol=None):
+    """Compute continuous ``w_cyc = cyclicality * stretch`` in [0, 1] + 10Y trend/margin anchors. ``symbol``: with too
+    little history of its own, the company is read from its product market, if it has one."""
     sector = (info or {}).get("sector") or ""
     if sector in EXCLUDED_SECTORS:
         reg = "financial" if sector == "Financial Services" else "real_estate"
@@ -269,9 +323,16 @@ def compute_cycle_profile(facts_gaap, info, ntm_rev, ntm_margin, ticker=None):
 
     common_yrs = sorted(y for y in (set(revs) & set(nis)) if revs[y] > 0)
     n_yrs = len(common_yrs)
-    if n_yrs < 6 or not ntm_rev or ntm_rev <= 0 or not ntm_margin or ntm_margin <= 0:
-        return {"w_cyc": 0.0, "cyclicality": 0.0, "stretch": 0.0, "regime": "compounder",
-                "phase": "", "n_yrs": n_yrs}
+    usable = bool(ntm_rev and ntm_rev > 0 and ntm_margin and ntm_margin > 0)
+    if n_yrs < MIN_YEARS and usable and symbol:
+        from engine.product_market import market_cycle
+        market = market_cycle(symbol)
+        profile = _market_profile(market, revs, ntm_rev, ntm_margin, n_yrs) if market and revs else None
+        if profile:
+            return profile
+    if n_yrs < MIN_YEARS or not usable:
+        return {"w_cyc": 0.0, "cyclicality": 0.0, "stretch": 0.0,
+                "regime": "short_history" if n_yrs < MIN_YEARS else "compounder", "phase": "", "n_yrs": n_yrs}
 
     margins = [nis[y] / revs[y] for y in common_yrs]
     oi_yrs = sorted(y for y in (set(revs) & set(ois)) if revs[y] > 0)
@@ -319,9 +380,7 @@ def compute_cycle_profile(facts_gaap, info, ntm_rev, ntm_margin, ticker=None):
     loss_comp = _clamp(cycle_losses / 1.5, 0.0, 1.0)
 
     rev_vs_trend = ntm_rev / rev_trend_now if rev_trend_now > 0 else 1.0
-    m_stretch = abs(ntm_margin - m_med) / max(0.04, 0.35 * max(0.05, abs(m_med)))
-    r_stretch = abs(math.log(max(0.1, rev_vs_trend))) / 0.45
-    stretch = _clamp(max(m_stretch, r_stretch), 0.0, 1.0)
+    stretch = _stretch(ntm_margin, m_med, rev_vs_trend)
 
     # Sustained structural margin plateau (3+ straight years at a higher stable plateau, 0 cycle losses)
     sustained_shift = False
@@ -366,9 +425,7 @@ def compute_cycle_profile(facts_gaap, info, ntm_rev, ntm_margin, ticker=None):
     elif regime == "inflection":
         phase = "elevated" if (ntm_margin > m_med + 0.03 or rev_vs_trend > 1.25) else "mid"
     else:
-        phase = ("peak" if (ntm_margin > m_med + 0.03 or rev_vs_trend > 1.25)
-                 else "trough" if (ntm_margin < m_med - 0.03 or rev_vs_trend < 0.85)
-                 else "mid")
+        phase = _phase(ntm_margin, m_med, rev_vs_trend)
 
     return {
         "w_cyc": w_cyc,
@@ -528,7 +585,7 @@ def weighted_roi(rois, div_yield_pct=0.0, weights=WEIGHTS):
 def apply_cyclical_adjustment(engine, peg_proj):
     """Return an updated projection dict with continuous cyclical blending when ``w_cyc > 0``.
 
-    For compounders, banks/REITs, young IPOs, or tickers without 6+ years of annual history,
+    For compounders, banks/REITs, or tickers without 6+ years of annual history (and no product market to stand in),
     returns ``peg_proj`` with ``cycle`` metadata (``w_cyc = 0.0``) and untouched PEG ROIs.
     """
     info = getattr(engine, "info", None) or {}
@@ -540,7 +597,8 @@ def apply_cyclical_adjustment(engine, peg_proj):
         out["weighted_roi"] = weighted_roi(peg_proj["roi"], peg_proj.get("div_yield"))
         return out
 
-    cycle = compute_cycle_profile(gaap, info, anchors["rev"], anchors["m"], ticker=getattr(engine, "ticker", None))
+    cycle = compute_cycle_profile(gaap, info, anchors["rev"], anchors["m"], ticker=getattr(engine, "ticker", None),
+                                  symbol=getattr(engine, "symbol", None))
     w = cycle["w_cyc"]
     if w <= 0.0:
         out = dict(peg_proj)
@@ -605,6 +663,7 @@ _REGIME_LABELS = {
     "semi_cyclical": "SEMI-CYCLICAL",
     "financial": "FINANCIAL",
     "real_estate": "REAL ESTATE",
+    "short_history": "SHORT HISTORY",
 }
 
 
@@ -613,6 +672,11 @@ def format_regime(cycle):
     if not isinstance(cycle, dict):
         return "COMPOUNDER"
     return _REGIME_LABELS.get(cycle.get("regime"), "COMPOUNDER")
+
+
+def normal_margin_label(cycle):
+    """What ``m_10y`` is the median of: the company's 10 years, or its product market's ('memory market median')."""
+    return f"{cycle['market']} market median" if cycle.get("market") else "10Y median"
 
 
 def format_cycle_badge(cycle):
@@ -636,7 +700,9 @@ def describe_cyclical_base_math(base_roi, fwd_pe, div_yield, cycle, base_sc):
     m10 = (cycle.get("m_10y") or 0) * 100.0
     mntm = (cycle.get("m_ntm") or 0) * 100.0
     rv = cycle.get("rev_vs_trend")
-    rev_note = f", rev {rv:.1f}x 10Y trend" if rv and abs(rv - 1.0) >= 0.25 else ""
+    normal = normal_margin_label(cycle)
+    rev_note = (f", rev {rv:.1f}x {'its normal level' if cycle.get('market') else '10Y trend'}"
+                if rv and abs(rv - 1.0) >= 0.25 else "")
     div = div_yield or 0.0
     lead = (f"{base_roi:.1f}% base ROI ({div:.1f}% dividend + {base_roi - div:.1f}%/yr price)"
             if div >= 0.05 else f"{base_roi:.1f}% base ROI")
@@ -645,11 +711,11 @@ def describe_cyclical_base_math(base_roi, fwd_pe, div_yield, cycle, base_sc):
     w_pct = int(round(cycle["w_cyc"] * 100))
     if regime == "inflection":
         # Non-cyclical framing: avoid 'cycle' / 'peak' words so downstream AI focuses on margin durability
-        head = f"Margin-inflection model (NTM margin {mntm:.0f}% vs {m10:.0f}% 10Y median{rev_note}; {w_pct}% normalization blend)"
+        head = f"Margin-inflection model (NTM margin {mntm:.0f}% vs {m10:.0f}% {normal}{rev_note}; {w_pct}% normalization blend)"
     elif regime == "semi_cyclical":
-        head = f"{badge} normalized model (NTM margin {mntm:.0f}% vs {m10:.0f}% 10Y median{rev_note}; {w_pct}% normalization blend)"
+        head = f"{badge} normalized model (NTM margin {mntm:.0f}% vs {m10:.0f}% {normal}{rev_note}; {w_pct}% normalization blend)"
     else:
-        head = f"{badge} normalized model (NTM margin {mntm:.0f}% vs {m10:.0f}% 10Y median{rev_note}; cycle weight {w_pct}%)"
+        head = f"{badge} normalized model (NTM margin {mntm:.0f}% vs {m10:.0f}% {normal}{rev_note}; cycle weight {w_pct}%)"
     return (
         f"{head}: {lead} assumes revenue {base_sc['rev_growth']:+.1f}%/yr, "
         f"net margin normalizing to {base_sc['net_margin']:.1f}%, {sh_txt} "

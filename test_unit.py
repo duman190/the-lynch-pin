@@ -3552,7 +3552,7 @@ class TestCyclicalROI(unittest.TestCase):
                 "terminal_growth": tg, "pegs": pegs, "roi": roi, "div_yield": div}
 
     def test_compounder_and_guardrails_stay_pure_peg(self):
-        from engine.cyclical_roi import compute_cycle_profile, format_cycle_badge
+        from engine.cyclical_roi import compute_cycle_profile, format_cycle_badge, format_regime
         yrs = list(range(2016, 2026))
         # Steady compounder (MSFT-like): consistent ~35-42% op margin, rising revenue
         revs = [100e9 * (1.13 ** i) for i in range(10)]
@@ -3574,9 +3574,15 @@ class TestCyclicalROI(unittest.TestCase):
             c_sec = compute_cycle_profile(cyc_gaap, {"sector": sec}, 140e9, 0.60)
             self.assertEqual((c_sec["w_cyc"], c_sec["regime"]), (0.0, exp_reg))
 
-        # Short history (<6Y) → excluded
+        # Short history (<6Y) → excluded, and labelled as that rather than as a compounder
         short_gaap = self._make_gaap(yrs[-4:], cyc_revs[-4:], cyc_nis[-4:], cyc_ois[-4:])
-        self.assertEqual(compute_cycle_profile(short_gaap, {"sector": "Technology"}, 140e9, 0.60)["w_cyc"], 0.0)
+        for sym in (None, "ARM"):  # ARM: no product market lists it
+            c_short = compute_cycle_profile(short_gaap, {"sector": "Technology"}, 140e9, 0.60, symbol=sym)
+            self.assertEqual((c_short["w_cyc"], c_short["regime"], c_short["n_yrs"]), (0.0, "short_history", 4))
+        self.assertEqual(format_regime(c_short), "SHORT HISTORY")
+        self.assertIsNone(format_cycle_badge(c_short))
+        # 10 years but no usable forecast says nothing about its history
+        self.assertEqual(compute_cycle_profile(gaap, {"sector": "Technology"}, None, None)["regime"], "compounder")
 
         # Young IPO scaling from early startup losses (PLTR-like: never collapsed after turning profitable)
         ipo_yrs = list(range(2020, 2026))
@@ -3668,6 +3674,85 @@ class TestCyclicalROI(unittest.TestCase):
         c_trough = compute_cycle_profile(gaap, {"sector": "Technology"}, 18e9, 0.04)
         self.assertEqual(c_trough["phase"], "trough")
         self.assertGreater(c_trough["w_cyc"], 0.5)
+
+    def _memory_market(self):
+        """Fake SEC filings for the memory market: MU, WDC and STX with 10 years, SNDK with its last 4."""
+        yrs = list(range(2016, 2026))
+        shape = [0.8, 1.2, 1.1, 0.8, 0.9, 1.1, 1.2, 0.6, 0.8, 1.5]
+        margin = [0.05, 0.25, 0.20, 0.03, 0.10, 0.18, 0.12, -0.20, 0.04, 0.30]
+        facts = {}
+        for sym, size, n in (("MU", 30e9, 10), ("WDC", 15e9, 10), ("STX", 10e9, 10), ("SNDK", 8e9, 4)):
+            revs = [size * k for k in shape][-n:]
+            nis = [r * m for r, m in zip(revs, margin[-n:])]
+            facts[sym] = self._make_gaap(yrs[-n:], revs, nis, [v * 1.2 for v in nis], [v * 1.3 for v in nis],
+                                         [r * 0.05 for r in revs])
+        return facts
+
+    def test_young_company_borrows_its_product_markets_cycle(self):
+        from engine import product_market
+        from engine.cyclical_roi import (compute_cycle_profile, describe_cyclical_base_math, format_cycle_badge,
+                                         format_regime)
+        from engine.lynch_pin_core import LynchPinEngine
+        facts, asked = self._memory_market(), []
+
+        def fetch(cik):
+            asked.append(cik)
+            if cik not in facts:
+                raise ValueError("no filings")
+            return {"facts": {"us-gaap": facts[cik]}}
+
+        tech = {"sector": "Technology"}
+        with patch.object(LynchPinEngine, "_get_cik", staticmethod(lambda s: s)), \
+                patch.object(LynchPinEngine, "_fetch_companyfacts_raw", staticmethod(fetch)), \
+                patch.dict(product_market._CACHE, clear=True):
+            c = compute_cycle_profile(facts["SNDK"], tech, 40e9, 0.60, symbol="SNDK")
+            self.assertEqual((c["regime"], c["phase"], c["n_yrs"]), ("cyclical", "peak", 4))
+            self.assertEqual((c["market"], c["market_peers"]), ("memory", ["MU", "STX", "WDC"]))
+            self.assertGreater(c["w_cyc"], 0.5)
+            # Normal revenue: about its size (8B), not the average of a glut and a boom
+            self.assertAlmostEqual(c["rev_trend_now"] / 8e9, 1.0, delta=0.15)
+            self.assertAlmostEqual(c["rev_vs_trend"], 40e9 / c["rev_trend_now"], places=1)
+            self.assertLess(c["m_10y"], 0.15)
+            self.assertEqual((format_regime(c), format_cycle_badge(c)), ("CYCLICAL", "Cyclical · Peak"))
+            txt = describe_cyclical_base_math(20.0, 3.0, 0.0, c,
+                                              {"rev_growth": -7, "eps_growth": -8, "net_margin": 39, "shares": -6, "pe": 14})
+            self.assertIn("memory market median", txt)
+            self.assertIn("its normal level", txt)
+            self.assertNotIn("10Y", txt)
+
+            # The others are downloaded once a day, and SKHY (no US filings) is asked again
+            asked.clear()
+            compute_cycle_profile(facts["SNDK"], tech, 40e9, 0.60, symbol="SNDK")
+            self.assertEqual(set(asked), {"SKHY"})
+
+            # A long history of its own always wins, without a download
+            asked.clear()
+            own = compute_cycle_profile(facts["MU"], tech, 150e9, 0.60, symbol="MU")
+            self.assertEqual((own["regime"], own["n_yrs"], "market" in own, asked), ("cyclical", 10, False, []))
+
+            # At its normal level there is nothing to normalize
+            level = compute_cycle_profile(facts["SNDK"], tech, c["rev_trend_now"], c["m_10y"], symbol="SNDK")
+            self.assertEqual((level["regime"], level["w_cyc"]), ("short_history", 0.0))
+
+        # SEC unreachable: under MIN_PEERS histories, so no market and no crash
+        with patch.object(LynchPinEngine, "_get_cik", staticmethod(lambda s: s)), \
+                patch.object(LynchPinEngine, "_fetch_companyfacts_raw", side_effect=OSError("down")), \
+                patch.dict(product_market._CACHE, clear=True):
+            self.assertIsNone(product_market.market_cycle("SNDK"))
+            c = compute_cycle_profile(facts["SNDK"], tech, 40e9, 0.60, symbol="SNDK")
+            self.assertEqual((c["regime"], c["w_cyc"]), ("short_history", 0.0))
+        self.assertIsNone(product_market.market_cycle("MSFT"))
+
+    def test_net_income_gap_filled_from_the_common_stock_tag(self):
+        # BKNG files no NetIncomeLoss after 2015, PAYX none for 2016-21
+        from engine.cyclical_roi import compute_cycle_profile
+        yrs = list(range(2016, 2026))
+        revs = [10e9 * 1.1 ** i for i in range(10)]
+        nis = [r * 0.25 for r in revs]
+        gaap = self._make_gaap(yrs, revs, nis, [r * 0.33 for r in revs])
+        gaap["NetIncomeLossAvailableToCommonStockholdersBasic"] = gaap.pop("NetIncomeLoss")
+        c = compute_cycle_profile(gaap, {"sector": "Consumer Cyclical"}, revs[-1] * 1.1, 0.26)
+        self.assertEqual((c["n_yrs"], c["regime"]), (10, "compounder"))
 
     def test_ai_research_build_dataset_uses_cyclical_base_math(self):
         from engine.ai_research import LynchPinResearcher

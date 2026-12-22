@@ -458,7 +458,7 @@ def build(engine, data, today=None):
     }
     cyc = proj.get("cycle")
     if isinstance(cyc, dict) and (cyc.get("w_cyc") or 0) > 0:
-        out["cycle"] = {k: cyc[k] for k in ("regime", "phase", "w_cyc", "m_10y", "m_ntm", "rev_vs_trend") if k in cyc}
+        out["cycle"] = {k: cyc[k] for k in ("regime", "phase", "w_cyc", "m_10y", "m_ntm", "rev_vs_trend", "market") if k in cyc}
         if proj.get("presets"):
             out["presets"] = {
                 pname: _align_scenarios(psc, anchors, hist)

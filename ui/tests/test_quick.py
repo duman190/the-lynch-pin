@@ -234,6 +234,13 @@ def test_cyclical_quick_overview_and_scan_brief(msft):
     assert "Reverse DCF: Cyclical · Peak normalized model" in brief
     assert "Cycle peak (NTM margin 64% vs 14% 10Y median)" in brief
 
+    # A young company read from its product market (SNDK): the median is the market's, not "10Y"
+    d["stats"]["cycle"]["market"] = "memory"
+    d["quick"] = quick.quick_overview(d)
+    brief = portal_data(d)
+    assert "Cycle peak (NTM margin 64% vs 14% memory market median)" in brief
+    assert "10Y median" not in brief and "rev 5.3x its normal level" in brief
+
     # Margin-inflection stock (NVDA-like): NO "Cycle peak" warning; framed as margin durability instead
     d_inf = copy.deepcopy(msft)
     d_inf["ticker"] = "NVDA"

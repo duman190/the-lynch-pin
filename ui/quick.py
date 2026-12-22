@@ -299,9 +299,10 @@ def _flags(d):
             add("high", f"Bear case loses money: {bear:.1f}%/yr over 5 years.")
         cyc = st.get("cycle")
         if isinstance(cyc, dict) and (cyc.get("w_cyc") or 0) >= 0.40:
+            from engine.cyclical_roi import normal_margin_label
             m10, mntm = (cyc.get("m_10y") or 0) * 100, (cyc.get("m_ntm") or 0) * 100
             if cyc.get("regime") == "cyclical" and cyc.get("phase") == "peak":
-                add("watch", f"Cycle peak (NTM margin {mntm:.0f}% vs {m10:.0f}% 10Y median): "
+                add("watch", f"Cycle peak (NTM margin {mntm:.0f}% vs {m10:.0f}% {normal_margin_label(cyc)}): "
                              f"ROIs are mid-cycle normalized; size for cyclical drawdowns.")
             elif cyc.get("regime") == "inflection" and mntm > m10 + 5.0:
                 add("watch", f"Elevated margins ({mntm:.0f}% NTM vs {m10:.0f}% 10Y median): "

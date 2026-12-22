@@ -226,6 +226,7 @@
   const REGIME_TITLES = {
     compounder: "Compounder", cyclical: "Cyclical", inflection: "Inflection",
     semi_cyclical: "Semi-cyclical", financial: "Financial", real_estate: "Real Estate",
+    short_history: "Short history",
   };
   function regimeTitle(cyc) {
     return (cyc && REGIME_TITLES[cyc.regime]) || "Compounder";
@@ -240,8 +241,8 @@
       ? (cyc.phase === "elevated" || cyc.phase === "peak" ? "Elevated" : "")
       : (cyc.phase === "peak" ? "Peak" : cyc.phase === "trough" ? "Trough" : cyc.phase === "mid" ? "Mid-cycle" : "");
     const parts = [];
-    if (isNum(cyc.m_10y) && isNum(cyc.m_ntm)) parts.push(`10Y median margin ${(cyc.m_10y * 100).toFixed(0)}% → NTM ${(cyc.m_ntm * 100).toFixed(0)}%`);
-    if (isNum(cyc.rev_vs_trend)) parts.push(`NTM rev ${cyc.rev_vs_trend.toFixed(2)}× 10Y trend`);
+    if (isNum(cyc.m_10y) && isNum(cyc.m_ntm)) parts.push(`${cyc.market ? `${cyc.market} market` : "10Y"} median margin ${(cyc.m_10y * 100).toFixed(0)}% → NTM ${(cyc.m_ntm * 100).toFixed(0)}%`);
+    if (isNum(cyc.rev_vs_trend)) parts.push(`NTM rev ${cyc.rev_vs_trend.toFixed(2)}× ${cyc.market ? "its normal level" : "10Y trend"}`);
     parts.push(`${isInf ? "normalization blend" : "cycle weight"} ${Math.round(cyc.w_cyc * 100)}%`);
     const cls = !isInf && cyc.phase === "peak" ? "cycle-badge cycle-peak"
       : !isInf && cyc.phase === "trough" ? "cycle-badge cycle-trough" : "cycle-badge";

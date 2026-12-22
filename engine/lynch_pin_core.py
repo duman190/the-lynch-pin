@@ -105,8 +105,9 @@ def _is_real_yf_ticker(ticker):
 # their picks, and numbers from two versions are never compared (social.scan_archive.since_line). 2 = Dec 2026:
 # fiscal Q4s in the SEC sums, short-term growth held, scenarios that never rise with the price. 4 = Dec 2026:
 # SEC total-revenue priority, Q4 drift & overlapping-quarter dedup, spin-off split consistency. 5 = Dec 2026: the
-# cycle's yearly revenue from the tag still in use, stand-in growth of 3% or less kept
-MODEL_VERSION = 5
+# cycle's yearly revenue from the tag still in use, stand-in growth of 3% or less kept. 6 = Dec 2026: a young company
+# in a cyclical product market (SNDK) is normalized with that market's cycle (engine/product_market.py)
+MODEL_VERSION = 6
 
 # XBRL tags/units for quarterly series extraction (in priority order). 'Revenues' first (matching
 # income_statement_grader): where both are tagged (lenders, insurers, REITs, agribusiness, leasing, fintech),
@@ -1103,6 +1104,7 @@ class LynchPinEngine:
                     "regime": cyc["regime"], "phase": cyc.get("phase") or "", "w_cyc": cyc.get("w_cyc") or 0.0,
                     "m_10y": cyc.get("m_10y"), "m_ntm": cyc.get("m_ntm"),
                     "rev_vs_trend": cyc.get("rev_vs_trend"),
+                    **({"market": cyc["market"]} if cyc.get("market") else {}),  # whose cycle it is, if not its own
                     "base_sc": {k: round(base_sc[k], 2) for k in ("rev_growth", "eps_growth", "net_margin", "shares", "pe")}
                     if base_sc else None,
                 }
