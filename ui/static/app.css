@@ -738,6 +738,11 @@ dialog#track .lightbox-close { position: static; float: none; margin: 0; flex: n
 .track-table .tr-sep { color: var(--dim); margin: 0 .4em; }
 .track-table .d-short { display: none; }
 .track-table .tr-since { font-weight: 800; }
+.track-table .tr-model td { padding: 0; background: var(--panel-2); border-bottom-color: var(--sky); }  /* the model changed here */
+.track-table .tr-model div {  /* width 0 + min-width: wraps in the table's width, never widens a column */
+  width: 0; min-width: 100%; box-sizing: border-box; padding: 7px 14px; white-space: normal; text-align: left;
+  color: var(--text); font: 500 .78rem/1.45 var(--sans);
+}
 .track-empty { padding: 28px 20px; text-align: center; }
 .track-note { margin: 0; padding: 10px 20px 14px; color: var(--dim); font-size: .78rem; }
 
@@ -1000,6 +1005,8 @@ dialog.dcf-dialog .lightbox-close { position: static; float: none; margin: 0; fl
   .track-table th:last-child, .track-table td:last-child { padding-right: 12px; }
   .track-table thead th { font-size: .6rem; letter-spacing: .02em; white-space: normal; vertical-align: bottom; }
   .track-table .tr-sep { margin: 0 .15em; }
+  .track-table .tr-model td:first-child { padding: 0; }
+  .track-table .tr-model div { padding: 7px 12px; font-size: .74rem; }
 
   .track-table .tr-unit { margin-left: 0; }
   .track-table .d-long { display: none; }

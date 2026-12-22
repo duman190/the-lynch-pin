@@ -33,13 +33,13 @@ def _default_backends():
     """Real engine functions, imported lazily (they pull yfinance / scipy, and pyplot without the native chart)."""
     from engine.balance_sheet_grader import grade_ticker as grade_bs
     from engine.income_statement_grader import grade_ticker as grade_income
-    from engine.lynch_pin_core import LynchPinEngine
+    from engine.lynch_pin_core import MODEL_VERSION, LynchPinEngine
     from engine.technical_timing import analyze, backtest_edge
     from ui import dcf
     from ui.levels import price_levels
-    return {"engine": LynchPinEngine, "grade_income": grade_income, "grade_bs": grade_bs,
-            "technicals": analyze, "levels": price_levels, "edge": backtest_edge, "dcf": dcf.build,
-            "visualizer": fastchart.visualizer_class()}
+    return {"engine": LynchPinEngine, "model_version": MODEL_VERSION,
+            "grade_income": grade_income, "grade_bs": grade_bs, "technicals": analyze, "levels": price_levels,
+            "edge": backtest_edge, "dcf": dcf.build, "visualizer": fastchart.visualizer_class()}
 
 
 class StageError(Exception):
@@ -188,6 +188,7 @@ class TickerAnalyzer:
             ctx["row"] = row
             data["flagged"] = str(row.get("Ticker", "")).endswith("*")
             data["stats"] = format_stats(row)
+            data["model_version"] = b.get("model_version")  # which formulas made these numbers (ui/track.py keeps it)
             if data["stats"]["history"] != "ok":
                 data["cacheable"] = False  # likely a transient Yahoo/EDGAR outage — let a retry recompute
             return "done"

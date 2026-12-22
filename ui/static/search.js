@@ -287,7 +287,7 @@
       (window.LynchTrack || window.LynchLazy) ? el("button", { type: "button", class: "btn-ghost btn-track",
         onpointerenter: () => window.LynchLazy && window.LynchLazy.prefetch("track"),
         onclick: () => (window.LynchLazy ? window.LynchLazy.ensure("track") : Promise.resolve(window.LynchTrack))
-          .then((m) => m && m.open(d.ticker || S.sym)).catch(() => {}) }, "View track record") : null);
+          .then((m) => m && m.open(d.ticker || S.sym, d.model_version)).catch(() => {}) }, "View track record") : null);
     fillChart();
     fillDcf();
     // widths via CSSOM (CSP forbids inline style attributes)

@@ -59,7 +59,7 @@ LEVELS = {"price": 430.0, "support": [{"price": 419.5, "p_touch_1m": 62.0}, {"pr
 
 
 def backends(**overrides):
-    b = {"engine": FakeEngine, "grade_income": lambda t: INCOME, "grade_bs": lambda t: CREDIT,
+    b = {"engine": FakeEngine, "model_version": 2, "grade_income": lambda t: INCOME, "grade_bs": lambda t: CREDIT,
          "technicals": lambda t: TECH, "levels": lambda t, price=None: LEVELS,
          "edge": lambda s, idx, days: EDGE, "visualizer": FakeVisualizer}
     b.update(overrides)

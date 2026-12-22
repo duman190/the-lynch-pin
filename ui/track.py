@@ -5,7 +5,12 @@ Every finished analysis (a visitor's or the nightly pre-cache's) offers its valu
 ISO week is kept (``INSERT OR IGNORE``), so a row never changes once written and "since then" always measures
 from the price the call was made at. ~100 bytes a row: a thousand tickers for five years is ~25 MB.
 
-    rows(sym)  → newest first: {date, price, growth (5Y EPS growth forecast, %), peg, bear, base, bull}
+Each row says which valuation model made it (``model_version``, the engine's ``MODEL_VERSION``): growth, PEG and
+ROI from two versions are not comparable, prices are. NULL = saved before versions were recorded (Dec 2026).
+Most of those are version 1, but the last ones can be version 2: read NULL as unknown. When the model changes
+mid-week, the week keeps the row it has, and the dialog (ui/static/track.js) says why it differs from the page.
+
+    rows(sym)  → newest first: {date, price, growth (5Y EPS growth forecast, %), peg, bear, base, bull, model_version}
 """
 import datetime as _dt
 import math
@@ -17,9 +22,11 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS valuations (
     ticker TEXT NOT NULL, week TEXT NOT NULL, date TEXT NOT NULL, ts REAL NOT NULL,
     price REAL NOT NULL, peg REAL, bear REAL, base REAL, bull REAL, growth REAL,
+    model_version INTEGER,
     PRIMARY KEY (ticker, week)) WITHOUT ROWID;
 """
-COLUMNS = ("date", "price", "growth", "peg", "bear", "base", "bull")
+ADDED = (("growth", "REAL"), ("model_version", "INTEGER"))  # nullable columns newer than the first databases
+COLUMNS = ("date", "price", "growth", "peg", "bear", "base", "bull", "model_version")
 LIMIT = 260  # rows returned: five years of weeks
 
 
@@ -44,9 +51,21 @@ class TrackRecord:
         self._db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.executescript(SCHEMA)
-        cols = {r[1] for r in self._db.execute("PRAGMA table_info(valuations)")}
-        if "growth" not in cols:  # a record from before the 5Y growth column: those rows show "–"
-            self._db.execute("ALTER TABLE valuations ADD COLUMN growth REAL")
+        self._migrate()
+
+    def _columns(self):
+        return {r[1] for r in self._db.execute("PRAGMA table_info(valuations)")}
+
+    def _migrate(self):
+        """Adds the columns an older database lacks; its rows keep NULL there. Runs on every start."""
+        for name, kind in ADDED:
+            if name in self._columns():
+                continue
+            try:
+                self._db.execute(f"ALTER TABLE valuations ADD COLUMN {name} {kind}")
+            except sqlite3.OperationalError:
+                if name not in self._columns():  # else another portal on the same file just added it
+                    raise
 
     def record(self, sym, entry, ts=None):
         """Keeps ``entry`` (a finished analysis) as ``sym``'s valuation for this week, unless the week has one.
@@ -60,14 +79,16 @@ class TrackRecord:
         day = self._today()
         iso = day.isocalendar()
         week = f"{iso[0]}-W{iso[1]:02d}"
+        version = entry.get("model_version")
         ts = ts if ts is not None else (self._clock() if self._clock else entry.get("generated_at") or 0.0)
         with self._lock:
             cur = self._db.execute(
-                "INSERT OR IGNORE INTO valuations (ticker, week, date, ts, price, peg, bear, base, bull, growth) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT OR IGNORE INTO valuations (ticker, week, date, ts, price, peg, bear, base, bull, growth, "
+                "model_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (sym, week, day.isoformat(), float(ts), price, peg,
                  _num(st.get("Bear")), _num(st.get("Base")), _num(st.get("Bull")),
-                 _num(st.get("growth_pct")) if _num(st.get("growth_pct")) is not None else _num(st.get("5YGrowth"))))
+                 _num(st.get("growth_pct")) if _num(st.get("growth_pct")) is not None else _num(st.get("5YGrowth")),
+                 version if isinstance(version, int) else None))
             return cur.rowcount == 1
 
     def rows(self, sym, limit=LIMIT):
