@@ -175,7 +175,7 @@ class TestBalanceSheetGrader(unittest.TestCase):
 
     _Q = pd.to_datetime(['2026-09-30', '2026-06-30', '2026-03-31', '2025-12-31'])
 
-    def _grade(self, op=(100,) * 4, interest=None, debt=None, fcf=(80,) * 4, cash=100.0, stub=False):
+    def _grade(self, op=(100,) * 4, interest=None, debt=None, fcf=(80,) * 4, cash=100.0, stub=False, liquid=None):
         from engine.balance_sheet_grader import grade_ticker
         nan = float('nan')
         inc = {'Operating Income': op, 'Normalized EBITDA': (125,) * 4}
@@ -184,6 +184,8 @@ class TestBalanceSheetGrader(unittest.TestCase):
         bs = {'Total Assets': (5000.0,) * 4, 'Cash And Cash Equivalents': (cash,) * 4}
         if debt is not None:
             bs['Total Debt'] = (debt,) * 4
+        if liquid is not None:
+            bs['Cash Cash Equivalents And Short Term Investments'] = (liquid,) * 4
         frame = lambda rows: pd.DataFrame(rows, index=self._Q, dtype=float).T
         bs = frame(bs)
         if stub:   # a just-reported quarter: listed with nothing but its share count
@@ -205,6 +207,9 @@ class TestBalanceSheetGrader(unittest.TestCase):
         # Debt-free / net-cash loss-maker with no reported interest stays unrated (not AAA)
         self.assertIsNone(self._grade(op=(-10,) * 4, debt=50.0))
         self.assertIsNone(self._grade(op=(-10,) * 4, debt=None))
+        # Short-term investments count as cash there (VRNS), but only when they cover the debt
+        self.assertIsNone(self._grade(op=(-10,) * 4, debt=500.0, liquid=600.0))
+        self.assertEqual(self._grade(op=(-10,) * 4, debt=500.0, fcf=(-10,) * 4, liquid=400.0)['rating'], 'D')
 
     def test_credit_matches_quarters_and_reads_the_new_ebitda_row(self):
         nan = float('nan')
@@ -2044,11 +2049,11 @@ class TestGrowthEstimator(unittest.TestCase):
         # Missing both revenue_estimate and revenueGrowth: capped at MAX_STAND_IN_GROWTH (25%)
         g2, _ = estimate_growth('RBD', {'pegRatio': None, 'earningsGrowth': 0.90}, t, 20.0, enrich=False)
         self.assertAlmostEqual(g2, MAX_STAND_IN_GROWTH)
-        # Fallback blended below 3% by fundamental cap returns 0 (symmetric with 5Y path)
+        # Fallback blended below 3% by the fundamental cap is kept (HD, 22 Dec 2026: 2.5%), so the stock stays valued
         slow = self._statements([100, 101, 102], [10, 10.1, 10.2], [1000, 1000, 1000])
         slow.earnings_estimate = slow.revenue_estimate = None
         g3, _ = estimate_growth('SLOW', {'pegRatio': None, 'earningsGrowth': 0.035}, slow, 20.0, enrich=False)
-        self.assertEqual(g3, 0)
+        self.assertTrue(1.8 < g3 < 3, g3)
 
     def test_fundamental_cap_sec_shares_fallback_and_cyclical_shares(self):
         from engine.cyclical_roi import _estimate_anchors
@@ -2463,7 +2468,7 @@ class TestHistoricalPegReconstruction(unittest.TestCase):
 
     def test_sec_rev_priority_and_empty_or_sparse_primary_fallthrough(self):
         from engine.lynch_pin_core import LynchPinEngine, _SEC_REV_TAGS
-        from engine.cyclical_roi import _REV_TAGS, sec_annual_series
+        from engine.cyclical_roi import _REV_TAGS, _sec_annual_revenue, sec_annual_series
         self.assertEqual(_SEC_REV_TAGS[0], 'Revenues')
         self.assertEqual(_REV_TAGS[0], 'Revenues')
         # When both tags have complete TTM ending on the same date, 'Revenues' wins over partial ASC-606 contract rev
@@ -2482,6 +2487,14 @@ class TestHistoricalPegReconstruction(unittest.TestCase):
         }
         self.assertAlmostEqual(LynchPinEngine._parse_sec_quarterly(zero_gaap, _SEC_REV_TAGS, ['USD'])['2025-12-31'], 25.0)
         self.assertAlmostEqual(sec_annual_series(zero_gaap, _REV_TAGS, positive_only=True)[2025], 100.0)
+        # A 'Revenues' tag that stopped earlier and held a part of the business (GIS-like) only fills missing years
+        part = {
+            'Revenues': {'units': {'USD': self._year(2022, [3] * 4) + self._year(2023, [3] * 4) + self._year(2024, [3] * 4)}},
+            'RevenueFromContractWithCustomerExcludingAssessedTax': {
+                'units': {'USD': self._year(2023, [30] * 4) + self._year(2024, [31] * 4) + self._year(2025, [32] * 4)}},
+        }
+        self.assertEqual(_sec_annual_revenue(part), {2022: 12, 2023: 120, 2024: 124, 2025: 128})
+        self.assertAlmostEqual(_sec_annual_revenue(gaap)[2025], 440.0)  # both run to 2025: 'Revenues' wins
         # Sparse 'Revenues' lacking consecutive quarters for TTM (NTAP-like) yields to complete contract revenue
         f = self._fact
         sparse_gaap = {

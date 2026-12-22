@@ -108,6 +108,14 @@ def sec_annual_series(gaap, tags, years=10, positive_only=False):
     return {y: by_year[y][2] for y in yrs}
 
 
+def _sec_annual_revenue(gaap, years=10):
+    """``sec_annual_series`` for revenue: the tags that run to the newest year first (``_REV_TAGS`` order on a tie),
+    the others only for the years those lack. A tag that stopped earlier can hold something else: GIS filed about
+    2B a year as 'Revenues' until 2024, next to 18-20B of sales under the contract tag it still uses."""
+    last = {t: max(sec_annual_series(gaap, (t,), years, positive_only=True), default=0) for t in _REV_TAGS}
+    return sec_annual_series(gaap, sorted(_REV_TAGS, key=lambda t: -last[t]), years, positive_only=True)
+
+
 def _ntm_revenue(ticker, info, fin_currency, now=None):
     """NTM consensus revenue (0y / +1y blend matching _ntm_eps), or None when unavailable."""
     try:
@@ -234,7 +242,7 @@ def compute_cycle_profile(facts_gaap, info, ntm_rev, ntm_margin, ticker=None):
         return {"w_cyc": 0.0, "cyclicality": 0.0, "stretch": 0.0, "regime": reg,
                 "phase": "", "excluded": sector, "n_yrs": 0}
 
-    revs = sec_annual_series(facts_gaap, _REV_TAGS, 10, positive_only=True)
+    revs = _sec_annual_revenue(facts_gaap)
     nis = sec_annual_series(facts_gaap, _NI_TAGS, 10)
     ois = sec_annual_series(facts_gaap, _OI_TAGS, 10)
     ocfs = sec_annual_series(facts_gaap, OCF_TAGS, 10)

@@ -104,8 +104,9 @@ def _is_real_yf_ticker(ticker):
 # Raise it with any change that moves PEG, deviation, growth or ROI for the same market data: scans keep it with
 # their picks, and numbers from two versions are never compared (social.scan_archive.since_line). 2 = Dec 2026:
 # fiscal Q4s in the SEC sums, short-term growth held, scenarios that never rise with the price. 4 = Dec 2026:
-# SEC total-revenue priority, Q4 drift & overlapping-quarter dedup, spin-off split consistency
-MODEL_VERSION = 4
+# SEC total-revenue priority, Q4 drift & overlapping-quarter dedup, spin-off split consistency. 5 = Dec 2026: the
+# cycle's yearly revenue from the tag still in use, stand-in growth of 3% or less kept
+MODEL_VERSION = 5
 
 # XBRL tags/units for quarterly series extraction (in priority order). 'Revenues' first (matching
 # income_statement_grader): where both are tagged (lenders, insurers, REITs, agribusiness, leasing, fintech),

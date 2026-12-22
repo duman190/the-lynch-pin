@@ -134,6 +134,7 @@ def grade_ticker(ticker_obj):
             return float(vals.mean() * 4) if len(vals) >= 2 else None
 
         total_debt, cash = _latest(*DEBT), _latest(*CASH)
+        liquid = _latest(*reversed(CASH))  # with short-term investments, where listed
 
         op_income = _quarters(inc, 'Operating Income')
         if len(op_income) < 2:
@@ -147,17 +148,18 @@ def grade_ticker(ticker_obj):
 
         # Interest: as reported, over the quarters that have both it and operating income (Yahoo can list it for
         # 2 of 4: CRM). Not reported: assumed on net debt (including for loss-makers, so indebted cash burners
-        # get rated D instead of bypassing --excl-bad), never read as "no debt to service"
+        # get rated D instead of bypassing --excl-bad), never read as "no debt to service". A loss-maker whose cash
+        # and short-term investments cover its debt has nothing to rate (VRNS: 631M against 514M): not D, not AAA
         interest = _quarters(inc, *INTEREST).abs()
         both = op_income.index.intersection(interest.index[interest > 0])
         if len(both) >= 2:
             basis, yearly_interest = 'reported', _yearly(interest[both])
             coverage = float(op_income[both].sum() / interest[both].sum())
+        elif op_income.sum() <= 0 and (liquid or 0) >= (total_debt or 0):
+            return None
         elif (total_debt or 0) > (cash or 0):
             basis, yearly_interest = 'estimated', (total_debt - (cash or 0)) * _ASSUMED_RATE
             coverage = _yearly(op_income) / yearly_interest
-        elif op_income.sum() <= 0:
-            return None  # losses with no net debt and no reported interest: nothing to rate (not AAA)
         else:
             basis, yearly_interest, coverage = 'none', None, 999.0  # no debt, or cash to pay it off = AAA
 

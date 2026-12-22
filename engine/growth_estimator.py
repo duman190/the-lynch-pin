@@ -336,6 +336,8 @@ def estimate_growth(symbol, info, ticker_obj, fwd_pe, enrich=False):
             fallback_g = fallback_g * 0.6 + fund_cap * 0.4
         fallback_g, capped = _cap_at_next_year(fallback_g, ticker_obj, fmp_outyears)
         fallback_g = _hold_short_term(fallback_g, ticker_obj, info)
-        return (fallback_g if fallback_g > 3 else 0), [fallback_src] + (['fy1_cap'] if capped else [])
+        # Not dropped at 3% or less, as a 5Y rate is: the cap's blend can only take it to 1.8-3% (HD: 2.5%), and
+        # without a rate the stock has no valuation at all
+        return fallback_g, [fallback_src] + (['fy1_cap'] if capped else [])
 
     return 0, []
