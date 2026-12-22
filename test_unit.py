@@ -1412,6 +1412,7 @@ class TestDropFromHigh(unittest.TestCase):
 
     @patch('engine.price_high.yf.download')
     def test_drops_from_high(self, download):
+        from engine.lynch_pin_core import GLOBAL_SESSION
         from engine.price_high import drops_from_high
         download.return_value = self._prices(INTU=[90, 40, 60], QQQ=[90, 80, 75])
         drops = drops_from_high(['INTU', 'QQQ', 'INTU'], {'INTU': 50.0})
@@ -1420,7 +1421,11 @@ class TestDropFromHigh(unittest.TestCase):
         self.assertEqual(download.call_count, 1)
         self.assertEqual(download.call_args.args[0], ['INTU', 'QQQ'])
         self.assertFalse(download.call_args.kwargs['auto_adjust'])  # a chart's high, dividends not added back
+        self.assertIs(download.call_args.kwargs['session'], GLOBAL_SESSION)
         self.assertEqual(drops_from_high(['INTU'], {'INTU': 120.0}), {'INTU': 0.0})  # a new high today
+        # Non-finite or non-positive scan prices fall back to last close instead of leaking NaN into drops
+        self.assertAlmostEqual(drops_from_high(['INTU'], {'INTU': float('nan')})['INTU'], -40)
+        self.assertAlmostEqual(drops_from_high(['INTU'], {'INTU': 0.0})['INTU'], -40)
 
     @patch('engine.price_high.yf.download')
     def test_missing_symbols_get_a_second_try_and_never_raise(self, download):
@@ -1469,23 +1474,37 @@ class TestDropFromHigh(unittest.TestCase):
         viz = LynchPinVisualizer(output_dir=tempfile.mkdtemp())
         rows = pd.DataFrame([dict(self.ROWS[0]), dict(self.ROWS[1], Base='-4.0%', Dev_SD=0.42), dict(self.ROWS[2])])
 
-        def draw(drops):
+        def draw(drops, sell_off=None):
             with patch.object(viz, '_get_benchmark_data', return_value=("S&P 500 (5.0Y)", 12.2)), \
                     patch.object(plt, 'close'):
-                self.assertGreater(os.path.getsize(viz.plot_comparative_benchmark(rows, "spy", drops)), 10_000)
+                self.assertGreater(
+                    os.path.getsize(viz.plot_comparative_benchmark(rows, "spy", drops, sell_off=sell_off)), 10_000)
             fig = plt.gcf()
-            texts = [t.get_text() for t in fig.axes[0].texts + fig.texts]
-            bars = [(round(b.get_y()), round(b.get_height())) for b in fig.axes[0].patches]
+            ax = fig.axes[0]
+            texts = [t.get_text() for t in ax.texts + fig.texts]
+            bars = [(round(b.get_y()), round(b.get_height())) for b in ax.patches]
+            ylim = ax.get_ylim()
+            badge_ys = [t.get_position()[1] for t in ax.texts if t.get_text().endswith(('SD', '0.91'))]
             plt.close(fig)
-            return texts, bars
+            return texts, bars, ylim, badge_ys
 
-        texts, bars = draw({'SPY': -6.4, 'INTU': -66.02, 'MCHP': -39.0})  # NVDA: no high known
+        texts, bars, _, _ = draw({'SPY': -6.4, 'INTU': -66.02, 'MCHP': -39.0})  # NVDA: no high known
         for t in ('12.2%', '-6%', '36.6%', '-66%', '-4.0%', '-39%', 'PEG 0.91', '-2.3 SD', '+0.4 SD',
                   'PROJECTED 5Y ROI vs DROP FROM ALL-TIME HIGH'):
             self.assertIn(t, texts)
+        self.assertNotIn('CORRECTION MODE', texts)
         self.assertEqual(texts.count('-2.3 SD'), 1)
         self.assertEqual(bars, [(0, 12), (-6, 6), (0, 37), (-66, 66), (-39, 39), (0, 37)])  # MCHP: no ROI bar below 0
-        texts, bars = draw({})  # Yahoo sent no highs: the ROI bars alone, under the old title
+        # Correction mode adds the badge to the title row and the ranking note to the footer
+        texts, _, _, _ = draw({'SPY': -14.0, 'INTU': -66.02, 'MCHP': -39.0}, sell_off=-14.0)
+        self.assertIn('CORRECTION MODE', texts)
+        self.assertIn('Correction mode: ranked 50/50 by PEG SD and drop from ATH', texts)
+        # Near-ATH short bars: outside SD badges stay comfortably inside the plot's y limits (no clipping)
+        _, _, (y_bot, y_top), badge_ys = draw({'SPY': -1.0, 'INTU': -2.0, 'MCHP': -1.5, 'NVDA': -1.0})
+        for y in badge_ys:
+            self.assertGreater(y, y_bot)
+            self.assertLess(y, y_top)
+        texts, bars, _, _ = draw({})  # Yahoo sent no highs: the ROI bars alone, under the old title
         self.assertIn('5Y INDEX RETURN vs PROJECTED 5Y BASE CASE ROI', texts)
         self.assertEqual(bars, [(0, 12), (0, 37), (0, 37)])
 
@@ -1497,9 +1516,9 @@ class TestSellOffRanking(unittest.TestCase):
                        'PEG': 1.0, 'Base': '20.0%'})
     DROPS = {'XEL': -4.0, 'INTU': -64.0, 'ADBE': -70.0, 'NVDA': -38.0, 'COST': -15.0}
 
-    def _order(self, drops, df=None):
+    def _order(self, drops, df=None, universe=None):
         import main as m
-        return list(m._rank_picks(self.DF if df is None else df, drops)['Ticker'])
+        return list(m._rank_picks(self.DF if df is None else df, drops, universe=universe)['Ticker'])
 
     def test_ranks(self):
         self.assertEqual(self._order({}), ['INTU', 'XEL', 'NVDA', 'ADBE*', 'COST'])           # deviation alone
@@ -1511,15 +1530,50 @@ class TestSellOffRanking(unittest.TestCase):
         some = {k: v for k, v in self.DROPS.items() if k != 'INTU'}                           # INTU: 1/5 and a half
         self.assertEqual(self._order(some)[:2], ['INTU', 'ADBE*'])
 
-    def _sell_off(self, index, drops):
+    def test_reranking_top_slice_preserves_full_universe_order(self):
+        """Re-ranking top N after FMP enrichment must anchor ranks to the full universe (not just the N picks)."""
+        import main as m
+        # Construct a 10-stock universe (non-contiguous index, like after --excl-bad) where A beats B in the
+        # full universe, but subset-only ranking on the top 3 would flip them!
+        # Full-universe dev ranks:  A=4/10, B=1/10, C=2/10, ...
+        # Full-universe drop ranks: A=1/10, B=5/10, C=6/10, ...
+        # Full-universe scores:     A=0.25, B=0.30, C=0.40  -> top 3: A, B, C
+        # Subset-only on [A, B, C]: A dev=3/3 drop=1/3 -> 0.67; B dev=1/3 drop=2/3 -> 0.50 (WRONG FLIP!)
+        syms = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J']
+        full = pd.DataFrame({
+            'Ticker': syms,
+            'Dev_SD': [-1.5, -2.5, -2.0, -1.8, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5],
+            'PEG': 1.0, 'Base': '20.0%',
+        }, index=[10, 20, 30, 40, 50, 60, 70, 80, 90, 100])
+        drops = {'A': -70.0, 'B': -30.0, 'C': -25.0, 'D': -5.0, 'E': -8.0,
+                 'F': -60.0, 'G': -50.0, 'H': -40.0, 'I': -20.0, 'J': -10.0}
+        ranked = m._rank_picks(full, drops)
+        top3 = ranked.head(3).reset_index(drop=True)
+        self.assertEqual(list(top3['Ticker']), ['A', 'B', 'C'])
+        # Confirm subset-only ranking WOULD have scrambled them, while universe-anchored keeps exact order
+        self.assertEqual(list(m._rank_picks(top3, drops)['Ticker']), ['B', 'A', 'C'])
+        self.assertEqual(list(m._rank_picks(top3, drops, universe=ranked)['Ticker']), ['A', 'B', 'C'])
+        # When FMP enrichment worsens A's Dev_SD (and adds a * flag), A moves down against the full universe
+        enriched = top3.copy()
+        enriched.loc[0, 'Ticker'] = 'A*'
+        enriched.loc[0, 'Dev_SD'] = 0.8
+        self.assertEqual(list(m._rank_picks(enriched, drops, universe=ranked)['Ticker']), ['B', 'C', 'A*'])
+
+    def _sell_off(self, index, drops, df=None):
         import main as m
         with patch.object(m, 'index_drop', return_value=index) as i, patch('builtins.print') as p, \
                 patch.object(m, 'drops_from_high', return_value=drops) as d:
-            out = m._sell_off_drops(self.DF, 'QQQ', {'INTU': 1.0})
-        i.assert_called_once_with('QQQ')
+            out = m._sell_off_drops(self.DF if df is None else df, 'QQQ', {'INTU': 1.0})
+        if df is None or not df.empty:
+            i.assert_called_once_with('QQQ')
+        else:
+            i.assert_not_called()
         return out, d, " ".join(str(c.args[0]) for c in p.call_args_list)
 
     def test_switch(self):
+        out, d, _ = self._sell_off(-15.0, self.DROPS, df=self.DF.iloc[0:0])
+        self.assertEqual(out, (None, {}))
+        d.assert_not_called()
         for index in (-6.1, -9.99, 0.0, None):  # None: Yahoo did not answer
             out, d, _ = self._sell_off(index, self.DROPS)
             self.assertEqual(out, (None, {}))
@@ -1529,7 +1583,7 @@ class TestSellOffRanking(unittest.TestCase):
             out, d, log = self._sell_off(index, drops)
             self.assertEqual(out, (index - 0.4, drops))
             self.assertEqual(d.call_args.args[0], ['XEL', 'INTU', 'ADBE', 'NVDA', 'COST', 'QQQ'])
-            self.assertIn("a sell-off", log)
+            self.assertIn("correction mode", log)
         self.assertEqual(self._sell_off(-12.0, self.DROPS)[0], (-12.0, self.DROPS))  # no high for the index itself
         out, _, log = self._sell_off(-19.0, {'XEL': -4.0, 'INTU': -64.0, 'ADBE': -70.0, 'QQQ': -19.4})
         self.assertEqual(out, (None, {}))
@@ -1545,20 +1599,23 @@ class TestSellOffRanking(unittest.TestCase):
 
     @patch('engine.price_high.yf.download')
     def test_index_drop_uses_closes(self, download):
+        from engine.lynch_pin_core import GLOBAL_SESSION
         from engine.price_high import index_drop
         days = pd.date_range('2026-01-01', periods=3)
         frame = pd.DataFrame({('High', 'SMH'): [500.0, 90, 90], ('Close', 'SMH'): [100.0, 80, 88]}, index=days)
         download.return_value = frame
         self.assertAlmostEqual(index_drop('SMH'), -12)
         self.assertEqual(download.call_args.args[0], "SMH")
+        self.assertTrue(download.call_args.kwargs['auto_adjust'])
+        self.assertIs(download.call_args.kwargs['session'], GLOBAL_SESSION)
         download.side_effect = [RuntimeError("busy"), frame]
         with patch('builtins.print'):
             self.assertAlmostEqual(index_drop('SMH'), -12)
             download.side_effect = RuntimeError("offline")
             self.assertIsNone(index_drop('SMH'))
 
-    def _scan(self, index):
-        """A dry run over five stocks; returns the X main post, the Threads main post and the chart's drops."""
+    def _scan(self, index, extra_argv=(), fmp_key=None, enrich_override=None):
+        """A dry run over five stocks; returns X post, Threads post, chart drops, and chart sell_off kwarg."""
         import sys, tempfile
         import main as m
         src = os.path.join(tempfile.mkdtemp(), "nasdaq_100.txt")
@@ -1572,35 +1629,51 @@ class TestSellOffRanking(unittest.TestCase):
                 self.sym, self.info, self.ticker = sym, {"currentPrice": 10.0}, MagicMock()
 
             def get_ticker_stats(self, enrich=False):
-                return dict(rows[self.sym])
+                r = dict(rows[self.sym])
+                if enrich and enrich_override and self.sym in enrich_override:
+                    r.update(enrich_override[self.sym])
+                return r
 
-        with patch.object(sys, 'argv', ['main.py', '--src', src, '--post', '--post_threads', '--dry-run']), \
+        env = {"FMP_API_KEY": fmp_key} if fmp_key else {}
+        with patch.dict(os.environ, env, clear=False), \
+                patch.object(sys, 'argv', ['main.py', '--src', src, '--post', '--post_threads', '--dry-run', *extra_argv]), \
                 patch.object(m, 'LynchPinEngine', FakeEngine), patch.object(m, 'index_drop', return_value=index), \
                 patch.object(m, 'drops_from_high', side_effect=lambda s, p=None: {
                     k: dict(self.DROPS, QQQ=-12.0)[k] for k in s}), \
+                patch.object(m, 'grade_ticker', return_value=None), patch.object(m, 'grade_bs_ticker', return_value=None), \
+                patch.object(m, 'analyze_technicals', return_value=None), patch.object(m, 'backtest_edge', return_value=None), \
                 patch.object(m, 'LynchPinVisualizer') as viz, patch.object(m, 'LynchPinResearcher') as r, \
                 patch.object(m, 'XPublisher') as x, patch.object(m, 'ThreadsPublisher') as t, patch('builtins.print'):
+            if not fmp_key:
+                os.environ.pop("FMP_API_KEY", None)
             r.return_value.get_batch_narrative.return_value = "SENTIMENT: calm"
             self.assertEqual(m.main(), 0)
-        return (x.preview.call_args.args[0], t.preview.call_args.args[0],
-                viz.return_value.plot_comparative_benchmark.call_args.args[2])
+        call = viz.return_value.plot_comparative_benchmark.call_args
+        return (x.preview.call_args.args[0], t.preview.call_args.args[0], call.args[2], call.kwargs.get('sell_off'))
 
     def test_posts_say_when_it_is_on(self):
         import re
 
         def order(text):
             return re.findall(r"(?:XEL|INTU|ADBE|NVDA|COST)(?=:)", text)
-        x, threads, drops = self._scan(-12.4)
-        self.assertIn("📉 Sell-off mode: QQQ is 12% below its high", x)
-        self.assertIn("📉 QQQ is 12% below its high: ranked half by PEG SD, half by drop\n\nTop 5", threads)
+        x, threads, drops, sell_off = self._scan(-12.4)
+        self.assertIn("📉 Correction mode: QQQ is 12% below its high", x)
+        self.assertIn("📉 Correction mode (QQQ -12%): ranked half by PEG SD, half by drop\n\nTop 5", threads)
         self.assertEqual(order(x), ['INTU', 'ADBE', 'NVDA', 'XEL', 'COST'])
         self.assertEqual(order(threads), order(x))
         self.assertEqual(drops, dict(self.DROPS, QQQ=-12.0))
-        x, threads, drops = self._scan(-6.1)
+        self.assertEqual(sell_off, -12.0)
+        # End-to-end --top 3 with FMP enrichment: unchanged Dev_SD keeps full-universe order (ADBE stays #2 over NVDA)
+        x, _, _, sell_off = self._scan(-12.4, extra_argv=('--top', '3'), fmp_key='test-key')
+        self.assertEqual(order(x), ['INTU', 'ADBE', 'NVDA'])
+        self.assertEqual(sell_off, -12.0)
+        # Normal mode: no correction banner, sell_off=None passed to chart
+        x, threads, drops, sell_off = self._scan(-6.1)
         self.assertNotIn("📉", x + threads)
         self.assertEqual(order(x), ['INTU', 'XEL', 'NVDA', 'ADBE', 'COST'])
         self.assertEqual(order(threads), order(x))
         self.assertEqual(drops, dict(self.DROPS, QQQ=-12.0))
+        self.assertIsNone(sell_off)
 
 
 class TestMainRefusesPartialScans(unittest.TestCase):

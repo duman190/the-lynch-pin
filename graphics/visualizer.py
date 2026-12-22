@@ -147,10 +147,12 @@ class LynchPinVisualizer:
             except Exception: continue
         return "S&P 500", 10
 
-    def plot_comparative_benchmark(self, df, source_name, drops=None):
+    def plot_comparative_benchmark(self, df, source_name, drops=None, sell_off=None):
         """The scan's first chart: each pick's projected 5Y ROI going up, next to the index's own 5Y return, and
         how far it is below its all-time high going down (``drops``, {symbol: %}, price_high.drops_from_high; a
-        symbol without one gets no lower bar). The badges carry the PEG, and its distance from its own mean."""
+        symbol without one gets no lower bar). The badges carry the PEG, and its distance from its own mean.
+        When ``sell_off`` is set (correction mode: index 10%+ below its high), the title and footer note the
+        50/50 ranking by PEG SD and drop from ATH."""
         drops = drops or {}
         index_label, index_return = self._get_benchmark_data(source_name)
         index_sym = next((sym for sym, lbl in BENCHMARKS.values() if index_label.startswith(lbl)), None)
@@ -162,6 +164,7 @@ class LynchPinVisualizer:
             bars.append((sym, float(row['Base'].replace('%', '')), drops.get(sym),
                          f"PEG {row['PEG']:.2f}", f"{row['Dev_SD']:+.1f} SD"))
         has_drops = any(drop is not None for _, _, drop, _, _ in bars)
+        correction = sell_off is not None
 
         sky_blue, grey, red = '#5D9CEC', '#444444', '#FF4B2B'
         white, background = '#FFFFFF', '#121212'
@@ -174,10 +177,12 @@ class LynchPinVisualizer:
         label_gap, badge_height = span * 0.013, span * 0.06
         bar_width, corner = 0.72, 0.12
         aspect = span / 9                  # makes the corners round: y runs over far more units than x
+        y_top, y_bot = top + span * 0.075, (low - span * 0.075 if has_drops else 0.0)
 
         def draw_bar(x, value, color, badge):
             """A rounded bar from 0 to ``value`` with its number at the end and the badge inside, or past the
             number when the bar is too short to hold it."""
+            nonlocal y_top, y_bot
             up = color != red
             height = max(value, 0) if up else -value  # a negative ROI is only its number: down is the drop
             if height > span * 0.002:
@@ -192,9 +197,15 @@ class LynchPinVisualizer:
                     path_effects=[withStroke(linewidth=5, foreground=background)])  # the index line stays off it
             if badge:
                 inside = abs(end) > badge_height * 1.3
-                ax.text(x, end * 0.45 if inside else end + sign * (span * 0.05 + badge_height * 0.6), badge,
+                by = end * 0.45 if inside else end + sign * (span * 0.05 + badge_height * 0.6)
+                ax.text(x, by, badge,
                         ha='center', va='center', color=white, fontsize=9.5, fontweight='black', zorder=10,
                         bbox=dict(facecolor=background, edgecolor=white, boxstyle='round,pad=0.38', linewidth=1.6))
+                if not inside:  # keep outside badges inside the plot frame
+                    if up:
+                        y_top = max(y_top, by + badge_height * 0.75)
+                    else:
+                        y_bot = min(y_bot, by - badge_height * 0.75)
 
         for x, (_, roi, drop, peg, dev) in enumerate(bars):
             draw_bar(x, roi, sky_blue if x else grey, peg)
@@ -208,7 +219,7 @@ class LynchPinVisualizer:
                 ha='left', va='center', zorder=6)
 
         ax.set_xlim(-0.5, right + 0.069 * len(bars))
-        ax.set_ylim(low - span * 0.075 if has_drops else 0, top + span * 0.075)
+        ax.set_ylim(y_bot, y_top)
         ax.set_xticks(range(len(bars)))
         ax.set_xticklabels([b[0] for b in bars], fontweight='bold', color='#E0E0E0', fontsize=13)
         ax.tick_params(axis='x', length=0, pad=8)
@@ -216,15 +227,22 @@ class LynchPinVisualizer:
         for spine in ax.spines.values():
             spine.set_visible(False)
 
-        fig.text(0.03, 0.945, 'PROJECTED 5Y ROI vs DROP FROM ALL-TIME HIGH' if has_drops
-                 else '5Y INDEX RETURN vs PROJECTED 5Y BASE CASE ROI',
-                 fontsize=20, fontweight='bold', color=sky_blue)
+        title = ('PROJECTED 5Y ROI vs DROP FROM ALL-TIME HIGH' if has_drops
+                 else '5Y INDEX RETURN vs PROJECTED 5Y BASE CASE ROI')
+        fig.text(0.03, 0.945, title, fontsize=20, fontweight='bold', color=sky_blue)
+        if correction:
+            fig.text(0.98, 0.953, 'CORRECTION MODE', fontsize=11.5, fontweight='black', color=white,
+                     ha='right', va='center',
+                     bbox=dict(facecolor=red, edgecolor=white, boxstyle='round,pad=0.34', linewidth=1.5))
         # ROI is a yearly rate, the drop a total: the legend says which is which
         legend = [(sky_blue, 'Projected ROI, % per year (base case)'), (grey, 'Index return, % per year')]
         if has_drops:
             legend.append((red, 'Below all-time high, % today'))
             fig.text(0.98, 0.014, "SD: how far today's PEG is from the stock's own 5Y mean", fontsize=10.5,
                      color='#9A9A9A', ha='right')
+        if correction:
+            fig.text(0.03, 0.014, "Correction mode: ranked 50/50 by PEG SD and drop from ATH", fontsize=10.5,
+                     color='#D8D8D8', ha='left')
         fig.legend(handles=[Patch(facecolor=c, edgecolor=white, label=text) for c, text in legend],
                    loc='upper left', bbox_to_anchor=(0.022, 0.935), ncol=3, frameon=False, fontsize=12,
                    labelcolor='#E0E0E0', handlelength=1.4, columnspacing=1.6)

@@ -110,41 +110,57 @@ def _bare(df):
     return df['Ticker'].str.replace('*', '', regex=False)
 
 
-def _rank_picks(df, drops):
-    """The scan's order, best first: the lowest PEG deviation. When the scan's index is in a sell-off ``drops``
+def _rank_picks(df, drops, universe=None):
+    """The scan's order, best first: the lowest PEG deviation. When the scan's index is in a correction ``drops``
     ({ticker: % below its all-time high}) is given, and the score is half the rank by deviation, half the rank by
-    drop. From 2013 to 2025 that did as well as deviation alone or better, on average, in the months an index was
-    10%+ below its high (few separate sell-offs). Ranks, not the values, so one extreme drop cannot carry a
-    stock; a stock without a drop counts as average."""
-    if not drops:
-        return df.sort_values(by='Dev_SD', ascending=True)
-    score = 0.5 * df['Dev_SD'].rank(pct=True) + 0.5 * _bare(df).map(drops).rank(pct=True).fillna(0.5)
-    return df.assign(_score=score).sort_values(by=['_score', 'Dev_SD']).drop(columns='_score')
+    drop. Ranks, not the values, so one extreme drop cannot carry a stock; a stock without a drop counts as average.
+
+    ``universe`` (the full filtered frame before ``--top N``): when re-ranking top picks after FMP enrichment,
+    percentile ranks stay anchored to the full universe (with the enriched rows' updated ``Dev_SD`` substituted in)
+    so unchanged picks keep their exact order and enriched moves are judged against the whole list."""
+    if not drops or df.empty:
+        return df.sort_values(by='Dev_SD', ascending=True, kind='mergesort')
+    bare = _bare(df)
+    if universe is None:
+        dev_rank = df['Dev_SD'].rank(pct=True)
+        drop_rank = bare.map(drops).rank(pct=True).fillna(0.5)
+    else:
+        ref = universe.assign(_sym=_bare(universe)).drop_duplicates(subset='_sym', keep='first')
+        updated = dict(zip(bare, df['Dev_SD']))
+        ref_dev = ref['_sym'].map(updated).fillna(ref['Dev_SD'])
+        dev_map = dict(zip(ref['_sym'], ref_dev.rank(pct=True)))
+        drop_map = dict(zip(ref['_sym'], ref['_sym'].map(drops).rank(pct=True).fillna(0.5)))
+        dev_rank = bare.map(dev_map).fillna(df['Dev_SD'].rank(pct=True))
+        drop_rank = bare.map(drop_map).fillna(0.5)
+    score = 0.5 * dev_rank + 0.5 * drop_rank
+    return df.assign(_score=score).sort_values(by=['_score', 'Dev_SD'], kind='mergesort').drop(columns='_score')
 
 
 def _sell_off_drops(df, idx_name, prices):
-    """``(the index's drop, {symbol: drop})`` when the scan's own index is in a sell-off; ``(None, {})`` when it is
-    not, or when Yahoo does not have the highs of nearly all the stocks."""
+    """``(the index's drop, {symbol: drop})`` when the scan's own index is in a correction; ``(None, {})`` when it
+    is not, when ``df`` is empty, or when Yahoo does not have the highs of nearly all the stocks."""
+    if df.empty:
+        return None, {}
     drop = index_drop(idx_name)
     if drop is None:
         return None, {}
     where = f"{idx_name} closed {abs(drop):.1f}% below its high"
     if drop > SELL_OFF:
-        print(f"\n📈 {where}, no sell-off: ranking by PEG deviation")
+        print(f"\n📈 {where}, no correction: ranking by PEG deviation")
         return None, {}
     drops = drops_from_high([*_bare(df), idx_name], prices)
     known = sum(s in drops for s in _bare(df))
     if known < 0.8 * len(df):
         print(f"\n⚠️ {where}, but only {known} of {len(df)} all-time highs: ranking by PEG deviation")
         return None, {}
-    print(f"\n📉 {where}, a sell-off: ranking half by PEG deviation, half by drop from the all-time high")
+    print(f"\n📉 {where}, correction mode: ranking half by PEG deviation, half by drop from the all-time high")
     return drops.get(idx_name, drop), drops  # the number in the first chart
 
 
 def _threads_main(title, sentiment, df, drops, sell_off=None, idx_name="SPY"):
     """The main Threads post: one short row per pick. Threads cuts a post at THREADS_MAX characters, which used
     to cost the last picks, so the 🤖 line is shortened instead (or left out when little of it would stay)."""
-    picks = "" if sell_off is None else (f"📉 {idx_name} is {abs(sell_off):.0f}% below its high: "
+    picks = "" if sell_off is None else (f"📉 Correction mode ({idx_name} -{abs(sell_off):.0f}%): "
                                          "ranked half by PEG SD, half by drop\n\n")
     picks += f"Top {len(df)} GARP deals: PEG | {'from ATH | ' if drops else ''}🎯ROI\n\n"
     for i, r in enumerate(df.to_dict('records')):
@@ -344,12 +360,14 @@ def main():
         if exclude:
             df = df[~df['Ticker'].isin(exclude)]
 
-    sell_off, drops = None, {}  # the index's drop in a sell-off; each symbol's % below its all-time high
+    sell_off, drops = None, {}  # the index's drop in a correction; each symbol's % below its all-time high
+    ranked_universe = None
     if args.portfolio:
         df = _sort_positions(df, weights)
     else:
         sell_off, drops = _sell_off_drops(df, _resolve_idx_name(args), prices)
         df = _rank_picks(df, drops)
+        ranked_universe = df
     if args.top:
         df = df.head(args.top)
     if args.excl_bad:
@@ -396,7 +414,7 @@ def main():
         if args.portfolio:
             df = _sort_positions(df, weights)
         else:
-            df = _rank_picks(df, drops)
+            df = _rank_picks(df, drops, universe=ranked_universe)
 
         # Reprint with enriched data
         _print_table(df)
@@ -539,7 +557,8 @@ def main():
             # Weight donut + weighted stats replaces the index benchmark bar chart
             comparison_img = viz.plot_portfolio(weights, portfolio_metrics)
         else:
-            comparison_img = viz.plot_comparative_benchmark(df, "spy" if args.weekly else args.src, drops)
+            comparison_img = viz.plot_comparative_benchmark(df, "spy" if args.weekly else args.src, drops,
+                                                            sell_off=sell_off)
 
         for _, row in df.iterrows():
             sym = row['Ticker'].replace('*', '')
@@ -570,7 +589,7 @@ def main():
                           f"\n\n👇 {len(weights)} positions, largest first{excluded_note}:"
         else:
             if sell_off is not None:
-                main_tweet += (f"📉 Sell-off mode: {idx_name} is {abs(sell_off):.0f}% below its high, so these are "
+                main_tweet += (f"📉 Correction mode: {idx_name} is {abs(sell_off):.0f}% below its high, so these are "
                                "ranked half by PEG deviation, half by drop from ATH.\n\n")
             main_tweet += f"Top {len(df)} GARP deals + ROI Projections:\n\n"
 
