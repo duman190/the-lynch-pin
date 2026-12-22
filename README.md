@@ -78,6 +78,12 @@ Narrative generation walks a **5-tier fallback chain** (3 attempts per tier; eac
 
 Transient errors (429/503) back off exponentially (30 s → 60 s, cap 120 s); billing, spend-cap, and daily-quota errors skip immediately to the next tier. All replies are normalized (`normalize_narrative`) and validated (`narrative_gaps`: non-empty `SENTIMENT:` plus every `$TICKER` block) before use.
 
+## Posted Threads
+
+Each thread is a header post, one reply per pick and a footer. `--dry-run` prints all of it and posts nothing.
+
+- **Since last time** (`social/scan_archive.py`): a pick that another scan posted in the last 7 days gets a line such as `🔁 Since Dec 14: price +3.2%, PEG deviation -1.6SD → -1.2SD, base ROI still 28.9%`. The numbers come from `scans/<kind>/scan.json`, which must stay on the machine that runs the scans. Picks made by different model versions (`MODEL_VERSION` in `engine/lynch_pin_core.py`) compare on price only, so a formula change never reads as a market move: raise it with any change that moves the numbers.
+
 ## Portfolio Mode
 
 `--portfolio FILE` runs a full portfolio X-ray from a `TICKER, SHARES` file (duplicate lots are summed; `#` comments ignored). Every position gets full deep analysis and is rolled up by market-value weight (`shares × price / total`; dollar values are never printed or plotted):

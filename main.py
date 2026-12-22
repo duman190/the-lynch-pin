@@ -1,4 +1,5 @@
 import argparse
+import math
 import pandas as pd
 import os
 import re
@@ -7,7 +8,7 @@ import sys
 import time
 from datetime import date
 from engine import scan_health
-from engine.lynch_pin_core import LynchPinEngine
+from engine.lynch_pin_core import LynchPinEngine, MODEL_VERSION
 from engine.income_statement_grader import print_grader_table, grade_ticker
 from engine.balance_sheet_grader import print_grader_table as print_bs_table, grade_ticker as grade_bs_ticker
 from engine.ai_research import LynchPinResearcher
@@ -16,7 +17,8 @@ from engine.portfolio import parse_portfolio_file, compute_weights, weighted_met
 from graphics.visualizer import LynchPinVisualizer
 from social.x_publisher import XPublisher, strip_cashtags
 from social.threads_publisher import ThreadsPublisher
-from social.scan_archive import SCAN_DIR, ai_ticker_narrative, save_scan, scan_kind, split_ai_overviews
+from social.scan_archive import (SCAN_DIR, add_since_line, ai_ticker_narrative, last_picks, save_scan, scan_kind,
+                                 since_line, split_ai_overviews)
 
 IDX_MAP = {
     "mag7": "MAGS", "mags": "MAGS",
@@ -49,6 +51,41 @@ def _extract_price(info):
         if isinstance(v, (int, float)) and v > 0:
             return float(v)
     return None
+
+
+def _pick_numbers(df, prices):
+    """{ticker: the numbers a later scan compares with (scan_archive.since_line)}; what is missing is left out."""
+    out = {}
+    for r in df.to_dict('records'):
+        sym = r['Ticker'].replace('*', '')
+        nums = {"price": prices.get(sym), "peg": r.get('PEG'), "dev": r.get('Dev_SD'),
+                "base_roi": str(r.get('Base')).rstrip('%'), "growth": str(r.get('5YGrowth')).rstrip('%')}
+        out[sym] = {}
+        for k, v in nums.items():
+            try:
+                v = float(v)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(v):
+                out[sym][k] = round(v, 4)
+    return out
+
+
+def _since_lines(picks, engines, root=SCAN_DIR):
+    """{ticker: "🔁 Since Dec 14: ..."} for the picks an earlier scan posted in the last 7 days."""
+    lines = {}
+    try:
+        before = last_picks(root)
+        for sym, pick in picks.items():
+            prev = before.get(sym)
+            if not prev:
+                continue
+            splits = engines[sym]._get_splits() if sym in engines else None
+            split = splits is not None and len(splits) > 0 and splits.index[-1].date() >= prev["date"]
+            lines[sym] = since_line(pick, prev, MODEL_VERSION, split)
+    except Exception as e:  # a nicety: never lose the thread over it
+        print(f"  ⚠️ No 'since last time' lines ({type(e).__name__}: {e})")
+    return {s: line for s, line in lines.items() if line}
 
 
 def _sort_positions(df, weights):
@@ -454,6 +491,8 @@ def main():
 
         num_emojis = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"]
         ticker_sub_tweets = []
+        picks = _pick_numbers(df, prices)
+        since = {} if args.portfolio else _since_lines(picks, engines)  # read before this scan is archived
 
         for i, (_, r) in enumerate(df.iterrows()):
             clean_t = r['Ticker'].replace('*', '')
@@ -470,6 +509,7 @@ def main():
             raw_narrative = raw_narrative.replace('📊 Reverse DCF:', '📊 Reverse 5Y DCF:')
             raw_narrative = raw_narrative.replace('🧪 Stomach Test:', '🐻 "Stomach Test" (why it can underperform in the next 5 years):')
             raw_narrative = raw_narrative.replace('🧪', '🐻')  # a bare "🧪:" label (no "Stomach Test") too
+            raw_narrative = add_since_line(raw_narrative, since.get(clean_t))
 
             formatted_reply = f"${clean_t}\n\n{raw_narrative}"
             if args.portfolio:
@@ -515,7 +555,7 @@ def main():
                 archived = save_scan(SCAN_DIR, kind,
                                      [{"text": main_tweet, "image": comparison_img, "name": bench_name}]
                                      + [dict(sub) for sub in ticker_sub_tweets] + [{"text": disclaimer}],
-                                     ai=ai_overview)
+                                     ai=ai_overview, picks=picks, model=MODEL_VERSION)
                 print(f"🗂️  Scan archived in {archived}/")
             except (OSError, ValueError) as e:  # the portal's archive must never block posting
                 print(f"  ⚠️ Could not archive the scan: {e}")
@@ -606,7 +646,7 @@ def main():
             raw_narrative = raw_narrative.replace('🧪 Stomach Test:', '\n🐻 "Stomach Test" (why it can underperform in the next 5 years):')
             raw_narrative = raw_narrative.replace('🧪', '🐻')  # a bare "🧪:" label (no "Stomach Test") too
             # Remove cashtags
-            formatted_reply = re.sub(r'\$([A-Z]+)', r'\1', raw_narrative)
+            formatted_reply = add_since_line(re.sub(r'\$([A-Z]+)', r'\1', raw_narrative), since.get(clean_t))
             if args.portfolio:
                 formatted_reply = f"{clean_t} — {r['Weight'] * 100:.1f}% of portfolio\n\n{formatted_reply}"
 

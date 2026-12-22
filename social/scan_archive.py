@@ -1,7 +1,8 @@
 """Scan archive: each daily scan's X thread (text + charts) in its own folder.
 
     scans/<kind>/scan.json             the thread (header post, one reply per ticker, footer) and the
-                                       run's raw AI overview (sentiment, portfolio thesis, per ticker)
+                                       run's raw AI overview (sentiment, portfolio thesis, per ticker),
+                                       and each pick's numbers, for the next scan's "since" line
     scans/<kind>/<TICKER>_valuation.png
     scans/<kind>/<idx>_benchmark.png   (portfolio_allocation.png for the portfolio X-ray)
 
@@ -18,7 +19,7 @@ import os
 import re
 import shutil
 import subprocess
-from datetime import datetime
+from datetime import date, datetime
 
 SCAN_DIR = "scans"
 SCAN_FILE = "scan.json"
@@ -72,10 +73,73 @@ def split_ai_overviews(bulk_text, tickers):
     return out
 
 
-def save_scan(root, kind, posts, day=None, title=None, subtitle=None, ai=None):
+def last_picks(root, day=None, days=7):
+    """{ticker: its numbers in the newest scan that posted it 1 to ``days`` days before ``day``}, each with that
+    scan's ``date`` and ``model``. The portfolio X-ray lists holdings, not picks: left out. Scans archived without
+    numbers (before Dec 2026, or rebuilt from a log) are skipped, and so is a file that can't be read."""
+    today = date.fromisoformat(day) if day else date.today()
+    out = {}
+    for kind in sorted(os.listdir(root)) if os.path.isdir(root) else []:
+        if kind == "portfolio" or not KIND_RE.match(kind):
+            continue
+        try:
+            with open(os.path.join(root, kind, SCAN_FILE), encoding="utf-8") as f:
+                doc = json.load(f)
+            posted = date.fromisoformat(doc["date"])
+            picks = dict(doc.get("picks") or {})
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if not 1 <= (today - posted).days <= days:
+            continue
+        for sym, p in picks.items():
+            if isinstance(p, dict) and (sym not in out or posted > out[sym]["date"]):
+                out[sym] = dict(p, date=posted, model=doc.get("model"))
+    return out
+
+
+def since_line(pick, before, model, split=False):
+    """What changed since a pick was last posted, e.g. "🔁 Since Dec 14: price +3.2%, PEG deviation -1.6SD →
+    -1.2SD, base ROI still 28.9%", or None when there is nothing to compare.
+
+    ``pick`` / ``before`` = {"price", "dev", "base_roi"}. Valuations from two model versions are not compared (a
+    formula change would read as a market move), nor prices across a stock split."""
+    if not before:
+        return None
+
+    def pair(key):
+        vals = pick.get(key), before.get(key)
+        ok = all(isinstance(v, (int, float)) and not isinstance(v, bool) and v == v for v in vals)
+        return vals if ok else None
+
+    bits = []
+    price = pair("price")
+    if price and price[1] > 0 and not split:
+        bits.append(f"price {round((price[0] / price[1] - 1) * 100, 1) + 0.0:+.1f}%")
+    if before.get("model") == model:
+        for key, name, unit in (("dev", "PEG deviation", "SD"), ("base_roi", "base ROI", "%")):
+            vals = pair(key)
+            if vals:
+                now, then = (f"{round(v, 1) + 0.0:.1f}{unit}" for v in vals)
+                bits.append(f"{name} {then} → {now}" if now != then else f"{name} still {now}")
+    d = before["date"]
+    return f"🔁 Since {d:%b} {d.day}: {', '.join(bits)}" if bits else None
+
+
+def add_since_line(text, line):
+    """``text`` with ``line`` between the overview and the reverse DCF: Threads cuts a post at 499 characters, so
+    at the end it would rarely be seen."""
+    if not line:
+        return text
+    head, dcf, rest = text.partition("📊")
+    return f"{head.rstrip()}\n\n{line}" + (f"\n\n{dcf}{rest}" if dcf else "")
+
+
+def save_scan(root, kind, posts, day=None, title=None, subtitle=None, ai=None, picks=None, model=None):
     """Writes ``posts`` (dicts with ``text``, optional ``ticker``, ``image`` = source PNG path and
     ``name`` = archived file name) and the run's AI overview ``ai`` (a JSON-able dict, e.g.
     sentiment / portfolio narrative / per-ticker text) to ``root/kind/``, replacing that folder only.
+    ``picks`` = {ticker: {"price", "peg", "dev", "base_roi", "growth"}} and the engine's ``model`` version are what
+    ``last_picks`` gives the next scan.
 
     The new folder is built next to the old one and swapped in, so a reader never sees half a scan.
     Returns the folder path.
@@ -107,6 +171,8 @@ def save_scan(root, kind, posts, day=None, title=None, subtitle=None, ai=None):
            "created": datetime.now().astimezone().isoformat(timespec="seconds"), "posts": out_posts}
     if ai:
         doc["ai"] = ai
+    if picks:
+        doc["picks"], doc["model"] = picks, model
     with open(os.path.join(stage, SCAN_FILE), "w", encoding="utf-8") as f:
         json.dump(doc, f, ensure_ascii=False, indent=1)
     old = os.path.join(root, f".{kind}.old")

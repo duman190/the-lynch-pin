@@ -101,6 +101,10 @@ def _is_real_yf_ticker(ticker):
     except Exception:
         return False
 
+# Raise it with any change that moves PEG, deviation, growth or ROI for the same market data: scans keep it with
+# their picks, and numbers from two versions are never compared (social.scan_archive.since_line)
+MODEL_VERSION = 1
+
 # XBRL tags/units for quarterly series extraction (in priority order)
 _SEC_EPS_TAGS = ['EarningsPerShareDiluted']
 _SEC_EPS_UNITS = ['USD/shares', 'EUR/shares', 'GBP/shares', 'JPY/shares']

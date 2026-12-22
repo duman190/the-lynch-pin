@@ -1281,6 +1281,71 @@ class TestScanHealth(unittest.TestCase):
         self.assertEqual(sh.rate_limit_events(), before + 1)
 
 
+class TestSinceLastTime(unittest.TestCase):
+
+    def test_archive_round_trip_takes_the_newest_scan_of_the_week(self):
+        import tempfile
+        from datetime import date
+        from social.scan_archive import last_picks, save_scan
+        root = tempfile.mkdtemp()
+        save = lambda kind, day, model=2, **p: save_scan(root, kind, [{"text": "x"}], day=day, model=model,
+                                                         picks={k: {"price": v} for k, v in p.items()})
+        save("smh", "2026-12-17", NVDA=100.0, MU=50.0)
+        save("mags", "2026-12-21", NVDA=110.0)
+        save("igv", "2026-12-11", FICO=900.0)           # 13 days old
+        save("qqq", "2026-12-24", ROST=140.0)           # today: this scan's own re-run
+        save("portfolio", "2026-12-20", PLTR=20.0)      # holdings, not picks
+        save_scan(root, "schd", [{"text": "archived before the numbers were kept"}], day="2026-12-23")
+        os.makedirs(os.path.join(root, "fintwit"))
+        with open(os.path.join(root, "fintwit", "scan.json"), "w") as f:
+            f.write("{half a file")
+        got = last_picks(root, day="2026-12-24")
+        self.assertEqual(sorted(got), ["MU", "NVDA"])
+        self.assertEqual(got["NVDA"], {"price": 110.0, "date": date(2026, 12, 21), "model": 2})
+        self.assertEqual(got["MU"]["date"], date(2026, 12, 17))   # exactly 7 days: last week's same scan
+        self.assertEqual(last_picks(os.path.join(root, "nope")), {})
+
+    def test_since_line(self):
+        from datetime import date
+        from social.scan_archive import since_line
+        before = {"price": 100.0, "dev": -1.62, "base_roi": 28.9, "date": date(2026, 12, 4), "model": 2}
+        now = {"price": 103.21, "dev": -1.2, "base_roi": 28.91}
+        self.assertEqual(since_line(now, before, 2),
+                         "🔁 Since Dec 4: price +3.2%, PEG deviation -1.6SD → -1.2SD, base ROI still 28.9%")
+        self.assertEqual(since_line(now, before, 3), "🔁 Since Dec 4: price +3.2%")     # the formula changed
+        self.assertNotIn("price", since_line(now, before, 2, split=True))
+        self.assertIsNone(since_line(now, before, 3, split=True))
+        self.assertIsNone(since_line(now, None, 2))
+        self.assertEqual(since_line({"price": 99.99}, before, 2), "🔁 Since Dec 4: price +0.0%")  # never "-0.0%"
+
+    def test_line_sits_above_the_reverse_dcf(self):
+        from social.scan_archive import add_since_line
+        self.assertEqual(add_since_line("🤖: Moat.\n\n📊 Reverse 5Y DCF: math 📊", "🔁 L"),
+                         "🤖: Moat.\n\n🔁 L\n\n📊 Reverse 5Y DCF: math 📊")
+        self.assertEqual(add_since_line("🤖: Moat.", "🔁 L"), "🤖: Moat.\n\n🔁 L")
+        self.assertEqual(add_since_line("🤖: Moat.", None), "🤖: Moat.")
+
+    def test_main_reads_its_rows_and_skips_the_price_across_a_split(self):
+        import main as m
+        from datetime import date
+        df = pd.DataFrame([{'Ticker': 'NVDA*', 'PEG': 0.21, 'Dev_SD': -2.0, 'Base': '40.5%', '5YGrowth': '56.7%'},
+                           {'Ticker': 'NEW', 'PEG': float('nan'), 'Dev_SD': None, 'Base': 'N/A', '5YGrowth': '9.0%'}])
+        picks = m._pick_numbers(df, {'NVDA': 18.0})
+        self.assertEqual(picks, {'NVDA': {"price": 18.0, "peg": 0.21, "dev": -2.0, "base_roi": 40.5, "growth": 56.7},
+                                 'NEW': {"growth": 9.0}})
+        before = {'NVDA': {"price": 180.0, "dev": -1.8, "base_roi": 40.5, "date": date(2026, 12, 14),
+                           "model": m.MODEL_VERSION}}
+        eng = MagicMock()
+        for day, priced in (('2026-12-16', False), ('2024-06-10', True)):
+            eng._get_splits.return_value = pd.Series({pd.Timestamp(day): 10.0})
+            with patch.object(m, 'last_picks', return_value=before):
+                lines = m._since_lines(picks, {'NVDA': eng})
+            self.assertEqual(list(lines), ['NVDA'])
+            self.assertEqual('price' in lines['NVDA'], priced)
+        with patch.object(m, 'last_picks', side_effect=RuntimeError("disk")), patch('builtins.print'):
+            self.assertEqual(m._since_lines(picks, {}), {})      # never costs the thread
+
+
 class TestMainRefusesPartialScans(unittest.TestCase):
     """A scan Yahoo throttled is not posted (exit 2), unless --force-post; --dry-run never posts."""
 
