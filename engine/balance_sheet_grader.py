@@ -109,11 +109,8 @@ def grade_ticker(ticker_obj):
         newest = next((c for c in bs_cols if assets is None or pd.notna(assets[c])), bs_cols[0])
 
         def _latest(*names):
-            for n in names:
-                r = row(bs, n)
-                if r is not None and pd.notna(r[newest]):
-                    return float(r[newest])
-            return None
+            r = row(bs, *names)
+            return float(r[newest]) if r is not None and pd.notna(r[newest]) else None
 
         def _recent(series):
             """Up to 4 non-NaN quarters within a trailing year of the newest reported quarter (drops leading
@@ -128,20 +125,9 @@ def grade_ticker(ticker_obj):
                 s = s[s.index >= s.index[0] - pd.Timedelta(days=300)]
             return s.head(4)
 
-        def _coalesce(df, *names):
-            """Combines alias rows newest-first, filling NaNs in preferred names from fallback names."""
-            if not isinstance(df, pd.DataFrame) or df.empty:
-                return None
-            out = None
-            for n in names:
-                r = row(df, n)
-                if r is not None:
-                    out = r if out is None else out.combine_first(r)
-            return out
-
         def _quarters(df, *names):
             """The row's values in the trailing 12 months (up to 4 newest non-NaN quarters)."""
-            return _recent(_coalesce(df, *names))
+            return _recent(row(df, *names))
 
         def _yearly(vals):
             """A year's flow from the 2-4 quarters reported, else None."""

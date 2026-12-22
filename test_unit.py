@@ -3280,6 +3280,92 @@ class TestTrailingFreeCashFlow(unittest.TestCase):
         self.assertIsNone(_fcf_margin_now(eng, None))
         self.assertIsNone(_fcf_margin_now(self.SimpleNamespace(info=eng.info, ticker=self._ticker()), 400.0))
 
+    def test_row_coalesces_partial_aliases_preserving_column_order(self):
+        from engine.statements import REVENUE, row
+        nan = float('nan')
+        df = pd.DataFrame({
+            'Total Revenue': [nan, nan, 100.0, 95.0],
+            'Operating Revenue': [120.0, 110.0, 99.0, 94.0],
+        }, index=self.Q[:4], dtype=float).T
+        r = row(df, *REVENUE)
+        self.assertEqual(list(r.index), list(self.Q[:4]))          # descending column order preserved
+        self.assertEqual(list(r.values), [120.0, 110.0, 100.0, 95.0])  # preferred wins where non-NaN, fallback fills NaNs
+
+    def test_sec_fcf_works_when_yahoo_is_empty_or_throttled(self):
+        from engine.statements import trailing_fcf
+        sec = self._sec({"NetCashProvidedByUsedInOperatingActivities": [("2025-10-01", "2026-09-30", 170.0)],
+                         "PaymentsToAcquirePropertyPlantAndEquipment": [("2025-10-01", "2026-09-30", 50.0)]})
+        empty = self._ticker()
+        empty._lynch_sec_gaap = sec
+        self.assertAlmostEqual(trailing_fcf(empty), 120.0)
+
+        class ThrottledWithSec:
+            _lynch_sec_gaap = sec
+
+            @property
+            def quarterly_cashflow(self):
+                raise RuntimeError("429")
+
+            @property
+            def cashflow(self):
+                raise RuntimeError("429")
+
+        self.assertAlmostEqual(trailing_fcf(ThrottledWithSec()), 120.0)
+
+    def test_sec_year_filters_forms_and_ignores_multiyear_spans(self):
+        from engine.statements import CAPEX_TAGS, OCF_TAGS, _sec_year
+        gaap = {
+            "NetCashProvidedByUsedInOperatingActivities": {"units": {"USD": [
+                {"start": "2024-10-01", "end": "2026-09-30", "val": 999.0, "filed": "2026-11-01", "form": "10-K"},  # 2Y span
+                {"start": "2025-10-01", "end": "2026-09-30", "val": 500.0, "filed": "2026-11-02", "form": "8-K"},   # non-10Q/K
+                {"start": "2025-10-01", "end": "2026-09-30", "val": 170.0, "filed": "2026-11-01", "form": "10-K"},
+            ]}},
+            "PaymentsToAcquirePropertyPlantAndEquipment": {"units": {"USD": [
+                {"start": "2025-10-01", "end": "2026-09-30", "val": 50.0, "filed": "2026-11-01", "form": "10-K/A"},
+            ]}},
+        }
+        self.assertEqual(_sec_year(gaap, OCF_TAGS)[1], 170.0)
+        self.assertEqual(_sec_year(gaap, CAPEX_TAGS)[1], 50.0)
+
+    def test_sec_fcf_respects_reporting_currency(self):
+        from engine.statements import trailing_fcf
+        t = self._ticker()
+        t._lynch_sec_gaap = self._sec({
+            "NetCashProvidedByUsedInOperatingActivities": [("2025-10-01", "2026-09-30", 170.0)],
+            "PaymentsToAcquirePropertyPlantAndEquipment": [("2025-10-01", "2026-09-30", 50.0)],
+        })
+        self.assertAlmostEqual(trailing_fcf(t, currency="USD"), 120.0)
+        self.assertIsNone(trailing_fcf(t, currency="CAD"))  # never return USD figures as CAD
+        # Ticker-attached reporting currency (e.g. from LynchPinEngine, used by balance_sheet_grader) also guards SEC units
+        t._lynch_fin_currency = "CAD"
+        self.assertIsNone(trailing_fcf(t))
+        # If SEC has CAD units, matching currency returns them
+        t._lynch_sec_gaap = {k: {"units": {"CAD": v["units"]["USD"]}} for k, v in t._lynch_sec_gaap.items()}
+        self.assertAlmostEqual(trailing_fcf(t), 120.0)
+        self.assertAlmostEqual(trailing_fcf(t, currency="CAD"), 120.0)
+
+    def test_cyclical_fcf_margin_requires_matching_period(self):
+        from engine.cyclical_roi import _fcf_margin_now
+        from engine.statements import trailing_fcf
+        # Yahoo has 5 quarters (2026-09-30 down to 2025-09-30); as_of=2026-06-30 sums the 4 ending 2026-06-30
+        t = self._ticker({'Free Cash Flow': [100.0, 20.0, 20.0, 20.0, 20.0]})
+        self.assertAlmostEqual(trailing_fcf(t, newest=False, as_of=pd.Timestamp('2026-06-30')), 80.0)
+        # Missing June quarter on Yahoo + SEC already a quarter ahead (2026-12-31) vs revenue on 2026-09-30 -> None
+        gap = self._ticker({'Free Cash Flow': [-35.0, float('nan'), -18.0, 15.0, 1.0]},
+                           {'Free Cash Flow': [50.0, 40.0]})
+        gap._lynch_sec_gaap = self._sec({
+            "NetCashProvidedByUsedInOperatingActivities": [("2025-12-29", "2026-12-27", 170.0)],
+            "PaymentsToAcquireProductiveAssets": [("2025-12-29", "2026-12-27", 20.0)],
+        })
+        eng = self.SimpleNamespace(info={"financialCurrency": "USD"}, ticker=gap)
+        self.assertIsNone(_fcf_margin_now(eng, 400.0, pd.Timestamp('2026-09-30')))
+        # When SEC ends on 2026-09-30 (matching revenue), it IS accepted
+        gap._lynch_sec_gaap = self._sec({
+            "NetCashProvidedByUsedInOperatingActivities": [("2025-10-01", "2026-09-30", 170.0)],
+            "PaymentsToAcquireProductiveAssets": [("2025-10-01", "2026-09-30", 50.0)],
+        })
+        self.assertAlmostEqual(_fcf_margin_now(eng, 400.0, pd.Timestamp('2026-09-30')), 0.3)
+
 
 class TestCyclicalROI(unittest.TestCase):
 

@@ -363,10 +363,17 @@ class LynchPinEngine:
 
         # Seed yfinance's exchange timezone from .info so the first .history() on a brand-new ticker
         # skips its extra v8/finance/chart?range=1d timezone probe (~100ms).
-        if real_yf and isinstance(self.info, dict):
-            tz = self.info.get("exchangeTimezoneName")
-            if tz and getattr(self.ticker, "_tz", None) is None:
-                self.ticker._tz = tz
+        if isinstance(self.info, dict):
+            if real_yf:
+                tz = self.info.get("exchangeTimezoneName")
+                if tz and getattr(self.ticker, "_tz", None) is None:
+                    self.ticker._tz = tz
+            fin_cur = self.info.get("financialCurrency") or self.info.get("currency")
+            if isinstance(fin_cur, str) and fin_cur:
+                try:
+                    self.ticker._lynch_fin_currency = fin_cur
+                except Exception:
+                    pass
 
     def _fetch_info_fast(self):
         """Fetch ticker.info with quoteSummary + v7/quote in parallel and skip the unused

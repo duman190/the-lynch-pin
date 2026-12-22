@@ -226,7 +226,8 @@ class TickerAnalyzer:
             ctx["g"] = b["grade_income"](ticker_obj)
             ctx["b"] = b["grade_bs"](ticker_obj)
             data["income"], data["credit"] = format_income(ctx["g"]), format_credit(ctx["b"])
-            data["profile"] = profile_from_info(ctx["engine"].info or {}, trailing_fcf(ticker_obj))
+            info = ctx["engine"].info or {}
+            data["profile"] = profile_from_info(info, trailing_fcf(ticker_obj, currency=info.get("financialCurrency")))
             dcf_fn = b.get("dcf")
             if dcf_fn is not None and "row" in ctx:
                 try:  # the DCF model (ui/dcf.py) is a bonus: never fail the grades over it

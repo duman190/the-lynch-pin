@@ -210,9 +210,11 @@ def _ticker_briefs(df, engines, grader_data, bs_data, tech_data, edge_data):
         sym = row['Ticker'].replace('*', '')
         try:
             eng = engines.get(sym)
-            briefs[sym] = scan_brief(row, getattr(eng, 'info', None), grader_data.get(sym), bs_data.get(sym),
+            info = getattr(eng, 'info', None)
+            briefs[sym] = scan_brief(row, info, grader_data.get(sym), bs_data.get(sym),
                                      tech_data.get(sym), edge_data.get(sym),
-                                     fcf=trailing_fcf(getattr(eng, 'ticker', None)))
+                                     fcf=trailing_fcf(getattr(eng, 'ticker', None),
+                                                      currency=(info or {}).get('financialCurrency')))
         except Exception as e:  # never lose the thread over the richer prompt
             print(f"  ⚠️ {sym}: no AI brief ({type(e).__name__}: {e}); using the raw metrics")
     return briefs

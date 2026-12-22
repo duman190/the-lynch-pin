@@ -134,7 +134,7 @@ def _estimate_anchors(engine, peg_proj):
     same = fin_currency == currency
 
     # Trailing 12M revenue & net income from already-fetched quarterly/annual income_stmt or quote
-    ttm_rev = ttm_ni = None
+    ttm_rev = ttm_ni = ttm_rev_end = None
     shares_hist = 0.0
     qinc = getattr(ticker, "quarterly_income_stmt", None) if ticker is not None else None
     inc = getattr(ticker, "income_stmt", None) if ticker is not None else None
@@ -146,6 +146,7 @@ def _estimate_anchors(engine, peg_proj):
                 vals = [_fin(revenue[c]) for c in cols]
                 if all(v is not None for v in vals):
                     ttm_rev = sum(vals)
+                    ttm_rev_end = pd.Timestamp(cols[0])
             if "Net Income" in qinc.index:
                 vals = [_fin(qinc.loc["Net Income", c]) for c in cols]
                 if all(v is not None for v in vals):
@@ -155,10 +156,13 @@ def _estimate_anchors(engine, peg_proj):
         revenue = row(inc, *REVENUE)
         if revenue is not None:
             ttm_rev = _fin(revenue[col])
+            if ttm_rev and ttm_rev > 0:
+                ttm_rev_end = pd.Timestamp(col)
         if "Net Income" in inc.index:
             ttm_ni = _fin(inc.loc["Net Income", col])
     if not ttm_rev or ttm_rev <= 0:
         ttm_rev = _fin(info.get("totalRevenue"))
+        ttm_rev_end = None
 
     # Historical share-count CAGR from already-fetched annual income_stmt if available
     if isinstance(inc, pd.DataFrame) and "Diluted Average Shares" in inc.index:
@@ -198,10 +202,11 @@ def _estimate_anchors(engine, peg_proj):
     if m1 is None:
         return None
 
-    return {"rev": float(ntm_rev), "m": float(m1), "shares_hist": float(shares_hist), "ttm_rev": ttm_rev}
+    return {"rev": float(ntm_rev), "m": float(m1), "shares_hist": float(shares_hist),
+            "ttm_rev": ttm_rev, "ttm_rev_end": ttm_rev_end}
 
 
-def _fcf_margin_now(engine, ttm_rev):
+def _fcf_margin_now(engine, ttm_rev, ttm_rev_end=None):
     """Trailing free cash flow / revenue from the company's statements, None without them (the 10Y median then
     stands in). May read one more statement from Yahoo, so it is only asked for cyclicals."""
     if not ttm_rev or ttm_rev <= 0:
@@ -209,7 +214,9 @@ def _fcf_margin_now(engine, ttm_rev):
     await_prefetch = getattr(engine, "_await_prefetch", None)
     if callable(await_prefetch):  # the portal is already fetching it: don't ask twice
         await_prefetch(("quarterly_cashflow",))
-    fcf = trailing_fcf(getattr(engine, "ticker", None), newest=False)  # the same quarters as the revenue
+    info = getattr(engine, "info", None) or {}
+    fin_currency = info.get("financialCurrency") or info.get("currency")
+    fcf = trailing_fcf(getattr(engine, "ticker", None), newest=False, currency=fin_currency, as_of=ttm_rev_end)
     return fcf / ttm_rev if fcf is not None else None
 
 
@@ -538,7 +545,8 @@ def apply_cyclical_adjustment(engine, peg_proj):
         market_cap = sh * peg_proj["price"] if sh and sh > 0 else None
 
     peg_sc = _peg_scenarios(peg_proj, anchors["m"], anchors["shares_hist"], conv)
-    mid_sc = _midcycle_scenarios(cycle, anchors["rev"], anchors["m"], _fcf_margin_now(engine, anchors["ttm_rev"]), conv,
+    mid_sc = _midcycle_scenarios(cycle, anchors["rev"], anchors["m"],
+                                 _fcf_margin_now(engine, anchors["ttm_rev"], anchors.get("ttm_rev_end")), conv,
                                  hist_pe, market_cap, peg_proj["div_yield"], anchors["shares_hist"])
 
     blended = {}
