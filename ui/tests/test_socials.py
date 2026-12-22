@@ -1,7 +1,9 @@
 """Socials: the cached "Latest on X" feed (fake X, no network) and the profile links."""
 import json
 import os
+import sys
 import time
+import types
 
 import pytest
 from PIL import Image
@@ -129,24 +131,74 @@ def test_page_shows_at_most_5_posts(tmp_path, env_file):
     assert [p["url"][-4:] for p in feed.snapshot()["x"]] == ["1001", "1002", "1003", "1004", "1005"]
 
 
-def test_x_text_is_unescaped(monkeypatch):
-    import sys
-    import types
+def tweet(i, text="hi", reply_to=None, media=None):
+    return types.SimpleNamespace(id=i, text=text, created_at=None, in_reply_to_user_id=reply_to,
+                                 attachments={"media_keys": [media]} if media else None, public_metrics={"like_count": 1})
 
-    class Resp:
-        includes = {}
-        data = [types.SimpleNamespace(id=7, text="R&amp;D &lt;3 &gt; $AMD", created_at=None, attachments=None,
-                                      public_metrics={"like_count": 1})]
 
-    class Client:
-        def __init__(self, **kw):
-            pass
+@pytest.fixture
+def x_pages(monkeypatch):
+    """fetch_x against a fake tweepy: ``x_pages([tweets], ...)`` sets the pages X answers with, one per request
+    (the last has no next_token), and returns the list the requests' parameters are recorded in."""
+    def use(*pages):
+        calls = []
 
-        def get_users_tweets(self, *a, **kw):
-            return Resp()
-    monkeypatch.setitem(sys.modules, "tweepy", types.SimpleNamespace(Client=Client))
+        class Client:
+            def __init__(self, **kw):
+                pass
+
+            def get_users_tweets(self, user_id, **kw):
+                n = len(calls)
+                calls.append(kw)
+                assert kw.get("pagination_token") == (f"p{n}" if n else None)
+                keys = [k for t in pages[n] for k in (t.attachments or {}).get("media_keys", [])]
+                media = [types.SimpleNamespace(media_key=k, url=f"https://pbs.twimg.com/{k}.jpg", preview_image_url=None)
+                         for k in keys]
+                return types.SimpleNamespace(data=pages[n] or None, includes={"media": media} if media else {},
+                                             meta={"next_token": f"p{n + 1}"} if n + 1 < len(pages) else {})
+        monkeypatch.setitem(sys.modules, "tweepy", types.SimpleNamespace(Client=Client))
+        return calls
+    return use
+
+
+def fetch_ids():
+    user, posts = soc.fetch_x({k: "t" for k in soc.TOKEN_NAMES}, user_id="42")
+    assert user == "42"
+    return [int(p["id"]) for p in posts]
+
+
+def test_x_text_is_unescaped(x_pages):
+    x_pages([tweet(7, "R&amp;D &lt;3 &gt; $AMD")])
     _, posts = soc.fetch_x({k: "t" for k in soc.TOKEN_NAMES}, user_id="42")
     assert posts[0]["text"] == "R&D <3 > $AMD" and posts[0]["url"].endswith("/status/7")
+
+
+def test_replies_and_reposts_are_left_out_in_one_small_read(x_pages):
+    calls = x_pages([tweet(i) for i in range(9, 4, -1)], [tweet(1)])
+    assert fetch_ids() == [9, 8, 7, 6, 5]
+    assert len(calls) == 1 and calls[0]["max_results"] == 5  # the widget is full: no second paid request
+    assert set(calls[0]["exclude"]) == {"retweets", "replies"}
+
+
+def test_a_reply_x_lets_through_is_dropped(x_pages):
+    x_pages([tweet(9), tweet(8, reply_to=42), tweet(7, reply_to=1234), tweet(6)])  # 42: the account's own thread
+    assert fetch_ids() == [9, 6]
+
+
+def test_a_short_read_is_topped_up_and_trimmed_to_the_widget(x_pages):
+    calls = x_pages([], [tweet(30 - i, media=f"m{i}") for i in range(9)], [tweet(1)])  # first: a thread's replies only
+    _, posts = soc.fetch_x({k: "t" for k in soc.TOKEN_NAMES}, user_id="42")
+    assert [p["id"] for p in posts] == ["30", "29", "28", "27", "26"]  # no images downloaded for posts not shown
+    assert posts[4]["image_src"] == "https://pbs.twimg.com/m4.jpg"  # each page brings its own media
+    assert [c["max_results"] for c in calls] == [5, 50]
+    assert all(set(c["exclude"]) == {"retweets", "replies"} for c in calls)
+
+
+def test_reads_stop_at_the_cap_or_the_end_of_the_timeline(x_pages):
+    calls = x_pages([tweet(9)], [tweet(8)], [], [tweet(7)])  # a quiet month: never pages through the whole history
+    assert fetch_ids() == [9, 8] and len(calls) == len(soc.PAGES) == 3
+    calls = x_pages([tweet(9)])  # a new account: no next_token
+    assert fetch_ids() == [9] and len(calls) == 1
 
 
 def test_failed_read_keeps_last_posts_and_waits_an_hour(tmp_path, env_file, monkeypatch):

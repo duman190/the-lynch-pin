@@ -279,6 +279,8 @@ function applyHealth(h) {
   state.health = h;
   // without -v the page shows no model name, token counts, thinking setting or cache chip (app.css)
   document.body.classList.toggle("verbose", !!h.verbose);
+  // --public: visitors get the disclaimer footer and no model-speed figures (app.css)
+  document.body.classList.toggle("public", !!h.public);
   $("#search-section").hidden = !h.features.search;
   $("#ai-hint").hidden = !h.features.ai;
   $("#edge-hint").hidden = !h.features.edge;
@@ -356,7 +358,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   const boot = readBoot();
   if (boot && boot.features) {
     state.boot = boot;
-    applyHealth({ ok: true, verbose: boot.verbose, benchmark: boot.benchmark, features: boot.features });
+    applyHealth({ ok: true, verbose: boot.verbose, public: boot.public, benchmark: boot.benchmark, features: boot.features });
   } else {
     await refreshHealth();
   }

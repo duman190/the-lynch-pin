@@ -199,6 +199,9 @@ body:not(.verbose) .aim-tokens, body:not(.verbose) .aim-thinking { display: none
 body:not(.verbose) .ai-metrics { flex-wrap: nowrap; }
 body:not(.verbose) .aim { min-width: 0; white-space: nowrap; }
 body:not(.verbose) .aim dd { overflow: hidden; text-overflow: ellipsis; }
+/* --public: how fast this machine's model writes is no use to a visitor (even with -v); the status line stays */
+body.public .ai-metrics { display: none; }
+body.public .local-only, body:not(.public) .public-only { display: none; }
 
 /* ── Portfolio Analyzer: positions in, X-ray out ──────────────────────────── */
 /* Portfolio mode: a switch over the search box turns it into a positions field; Analyze opens /?pf= */

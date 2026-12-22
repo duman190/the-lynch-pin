@@ -188,7 +188,7 @@ class PortalApp:
 
     def health(self):
         out = {"ok": True, "uptime_s": round(time.time() - self.started, 1), "lan": self.settings.lan,
-               "benchmark": self.settings.benchmark, "verbose": self.settings.verbose,
+               "benchmark": self.settings.benchmark, "verbose": self.settings.verbose, "public": self.public,
                "features": {"search": self.jobs is not None, "ai": self.llm is not None, "scans": True,
                             "edge": bool(self.settings.edge),
                             "refresh": self.jobs is not None and self.jobs.allow_refresh,
@@ -501,6 +501,7 @@ def make_handler(app):
                     "popular": app.stats is not None,
                 },
                 "verbose": bool(settings.verbose),
+                "public": bool(app.public),
                 "benchmark": settings.benchmark,
                 "assets": assets,
             }

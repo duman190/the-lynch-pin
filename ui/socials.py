@@ -3,8 +3,9 @@
 X reads are metered, so a background thread reads X once a day at the read time (9 AM Pacific by default:
 before the 1 PM scan posts, so the widget shows what else is on X instead of repeating the Latest
 scans widget; on startup if that day's read was missed), keeps it on disk, and everyone is served
-from there: one X request of 5 posts a day. Page views never trigger a read. After a failed fetch the
-last good posts stay up and the next try waits an hour. Post images are downloaded and re-encoded
+from there: 5 posts a day, or a dozen or so when the account's threads push its top-level posts down the
+timeline (see PAGES). Page views never trigger a read. After a failed fetch the last good posts stay up
+and the next try waits an hour. Post images are downloaded and re-encoded
 as JPEG here, because the page may only load images from this server (CSP img-src 'self').
 
 Tokens come from venv/bin/activate (where main.py's posting tokens live), else from the environment.
@@ -25,8 +26,12 @@ import datetime
 
 HANDLE = "lynch_pin_quant"  # the profile links (X, Instagram, Threads) are in static/index.html
 TOKEN_NAMES = ("X_API_KEY", "X_API_SECRET", "X_ACCESS_TOKEN", "X_ACCESS_SECRET")
-POSTS = 5  # the fewest X returns per request
 SHOW = 5   # posts on the page
+# Posts asked for per X request, until SHOW top-level ones are in. X bills each post it returns, not the replies
+# it leaves out, but a request may count those towards its size: a daily scan is a thread of 6-10 posts, so 5 can
+# come back as none. The first request is the smallest X takes; two larger ones reach back about 100 posts (over
+# a week) and are only made while posts are missing.
+PAGES = (5, 50, 50)
 RETRY_S = 3600
 READ_AT = "09:00"               # daily X read time...
 READ_TZ = "America/Los_Angeles"  # ...in this time zone (PDT / PST), whatever the server's clock says
@@ -77,27 +82,36 @@ def read_tokens(env_file):
 
 # ── network (swapped out in tests) ────────────────────────────────────────────
 def fetch_x(tok, user_id=None):
-    """(user_id, [post]) for the account's latest posts, newest first."""
+    """(user_id, [post]) for the account's latest ``SHOW`` top-level posts, newest first: no reposts, no replies,
+    and so none of the later posts of its own threads (each one is a reply to the post before)."""
     import tweepy
     c = tweepy.Client(consumer_key=tok["X_API_KEY"], consumer_secret=tok["X_API_SECRET"],
                       access_token=tok["X_ACCESS_TOKEN"], access_token_secret=tok["X_ACCESS_SECRET"])
     if not user_id:
         user_id = str(c.get_me(user_auth=True).data.id)
-    # X returns post text HTML-escaped ("R&amp;D"); the page sets it as text, so it is unescaped here
-    r = c.get_users_tweets(user_id, max_results=POSTS, exclude=["retweets"], user_auth=True,
-                           tweet_fields=["created_at", "public_metrics"], expansions=["attachments.media_keys"],
-                           media_fields=["url", "preview_image_url", "type"])
-    media = {m.media_key: (m.url or m.preview_image_url) for m in (r.includes or {}).get("media", [])}
-    posts = []
-    for t in r.data or []:
-        keys = (t.attachments or {}).get("media_keys") or []
-        pm = t.public_metrics or {}
-        posts.append({"id": str(t.id), "text": html.unescape(t.text), "time": t.created_at.isoformat() if t.created_at else "",
-                      "url": f"https://x.com/{HANDLE}/status/{t.id}",
-                      "image_src": next((media[k] for k in keys if media.get(k)), None),
-                      "likes": pm.get("like_count"), "replies": pm.get("reply_count"),
-                      "reposts": pm.get("retweet_count"), "views": pm.get("impression_count")})
-    return user_id, posts
+    posts, more = [], {}
+    for size in PAGES:
+        r = c.get_users_tweets(user_id, max_results=size, exclude=["retweets", "replies"], user_auth=True,
+                               tweet_fields=["created_at", "public_metrics", "in_reply_to_user_id"],
+                               expansions=["attachments.media_keys"],
+                               media_fields=["url", "preview_image_url", "type"], **more)
+        media = {m.media_key: (m.url or m.preview_image_url) for m in (r.includes or {}).get("media", [])}
+        for t in r.data or []:
+            if t.in_reply_to_user_id:  # a reply X let through (a thread's posts reply to the account itself)
+                continue
+            keys = (t.attachments or {}).get("media_keys") or []
+            pm = t.public_metrics or {}
+            # X returns post text HTML-escaped ("R&amp;D"); the page sets it as text, so it is unescaped here
+            posts.append({"id": str(t.id), "text": html.unescape(t.text), "time": t.created_at.isoformat() if t.created_at else "",
+                          "url": f"https://x.com/{HANDLE}/status/{t.id}",
+                          "image_src": next((media[k] for k in keys if media.get(k)), None),
+                          "likes": pm.get("like_count"), "replies": pm.get("reply_count"),
+                          "reposts": pm.get("retweet_count"), "views": pm.get("impression_count")})
+        token = (r.meta or {}).get("next_token")
+        if len(posts) >= SHOW or not token:
+            break
+        more = {"pagination_token": token}
+    return user_id, posts[:SHOW]
 
 
 def download_jpeg(src, dest):

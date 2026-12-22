@@ -2,6 +2,8 @@
 import datetime as _dt
 import http.client
 import json
+import os
+import re
 import threading
 import time
 
@@ -186,6 +188,44 @@ def test_public_health_strips_the_local_model_address():
     h = PortalApp(s, jobs=None, llm=LLM()).health()
     assert h["ai"] == {"available": False, "model": "qwen/qwen3", "model_short": "qwen3", "ctx": 65536,
                        "reason": "local model unavailable"}
+
+
+# ── what the page shows a visitor ───────────────────────────────────────────
+@pytest.mark.parametrize("mode", ["local", "lan", "public"])
+def test_the_page_knows_whether_it_is_public(tmp_path, mode):
+    """The page's boot JSON and /api/health (polled every 30 s) say whether this is --public; app.js turns that into
+    body.public, which picks the footer line and hides the model-speed figures (app.css)."""
+    from ui.tests import test_server
+    s = Settings()
+    s.cache_dir, s.public, s.lan = str(tmp_path / "cache"), mode == "public", mode == "lan"
+    httpd = test_server.serve(PortalApp(s))
+    try:
+        for path in ("/", "/?t=MSFT"):
+            page = test_server.get(httpd, path)[1].decode()
+            boot = json.loads(re.search(r'<script id="boot" type="application/json">(.*?)</script>', page, re.S).group(1))
+            assert boot["public"] is (mode == "public"), path
+        assert json.loads(test_server.get(httpd, "/api/health")[1])["public"] is (mode == "public")
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_footer_and_speed_figures_follow_public_mode():
+    static = Settings().static_dir
+    read = lambda name: open(os.path.join(static, name), encoding="utf-8").read()  # noqa: E731
+    footer = re.search(r'<footer class="footer">(.*?)</footer>', read("index.html"), re.S).group(1)
+    lines = dict(re.findall(r'<span class="muted (local|public)-only">(.*?)</span>', footer))
+    assert lines["local"] == "Local network only"
+    assert "Not financial advice" in lines["public"] and "Yahoo Finance" in lines["public"]
+    assert "ocal network" not in lines["public"]
+    css = read("app.css")
+    assert "body.public .local-only, body:not(.public) .public-only { display: none; }" in css
+    assert "body.public .ai-metrics { display: none; }" in css  # TTFT, tok/s, ...: search.js and portfolio.js
+    for name in ("search.js", "portfolio.js"):
+        assert 'el("dl", { class: "ai-metrics"' in read(name), name  # the figures live in the bar the rule hides
+        assert read(name).count("tok/s") == 1, name  # ...and nowhere else
+    app = read("app.js")
+    assert 'classList.toggle("public", !!h.public)' in app and "public: boot.public" in app
 
 
 # ── what the tunnel forwards ────────────────────────────────────────────────
