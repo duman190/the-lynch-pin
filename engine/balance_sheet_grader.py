@@ -1,6 +1,6 @@
 import pandas as pd
 
-from engine.statements import CASH, DEBT, EBITDA, INTEREST, row
+from engine.statements import CASH, DEBT, EBITDA, INTEREST, _fcf, row, trailing_fcf
 
 # Damodaran's interest coverage ratio -> synthetic rating lookup
 # Source: Damodaran Online (NYU Stern) - updated thresholds for large-cap firms
@@ -102,19 +102,46 @@ def grade_ticker(ticker_obj):
         if bs is None or bs.empty or inc is None or inc.empty:
             return None
 
-        # The newest quarter with a full balance sheet: Yahoo lists a just-reported one with only its share count
-        # for days to weeks, and a debt missing there is not "no debt"
+        # The newest quarter with a full balance sheet (columns sorted newest-first): Yahoo lists a just-reported
+        # one with only its share count for days to weeks, and a debt missing there is not "no debt"
+        bs_cols = sorted(bs.columns, reverse=True)
         assets = row(bs, 'Total Assets')
-        newest = next((c for c in bs.columns if assets is None or pd.notna(assets[c])), bs.columns[0])
+        newest = next((c for c in bs_cols if assets is None or pd.notna(assets[c])), bs_cols[0])
 
         def _latest(*names):
-            vals = (bs.loc[n, newest] for n in names if n in bs.index)
-            return next((float(v) for v in vals if pd.notna(v)), None)
+            for n in names:
+                r = row(bs, n)
+                if r is not None and pd.notna(r[newest]):
+                    return float(r[newest])
+            return None
+
+        def _recent(series):
+            """Up to 4 non-NaN quarters within a trailing year of the newest reported quarter (drops leading
+            stub-NaN columns without losing the 4th quarter, and never pulls a 5th quarter from >12 months ago)."""
+            if series is None:
+                return pd.Series(dtype=float)
+            s = series.dropna().astype(float)
+            if s.empty:
+                return s
+            s = s.sort_index(ascending=False)
+            if isinstance(s.index, pd.DatetimeIndex):
+                s = s[s.index >= s.index[0] - pd.Timedelta(days=300)]
+            return s.head(4)
+
+        def _coalesce(df, *names):
+            """Combines alias rows newest-first, filling NaNs in preferred names from fallback names."""
+            if not isinstance(df, pd.DataFrame) or df.empty:
+                return None
+            out = None
+            for n in names:
+                r = row(df, n)
+                if r is not None:
+                    out = r if out is None else out.combine_first(r)
+            return out
 
         def _quarters(df, *names):
-            """The row's values in the 4 newest quarters (missing ones left out)."""
-            r = row(df, *names)
-            return r.head(4).dropna().astype(float) if r is not None else pd.Series(dtype=float)
+            """The row's values in the trailing 12 months (up to 4 newest non-NaN quarters)."""
+            return _recent(_coalesce(df, *names))
 
         def _yearly(vals):
             """A year's flow from the 2-4 quarters reported, else None."""
@@ -126,27 +153,36 @@ def grade_ticker(ticker_obj):
         if len(op_income) < 2:
             return None
         ebitda = _yearly(_quarters(inc, *EBITDA))
-        fcf = _yearly(_quarters(cf, 'Free Cash Flow'))
+        # Prefer statement TTM FCF (handles OCF + CapEx, stub columns, SEC fallback for missing Yahoo quarters,
+        # and annual fallback); fall back to annualizing 2-3 recent quarters when no full 12M series exists.
+        fcf = trailing_fcf(ticker_obj, newest=False)
+        if fcf is None and cf is not None and not cf.empty:
+            fcf = _yearly(_recent(_fcf(cf)))
 
         # Interest: as reported, over the quarters that have both it and operating income (Yahoo can list it for
-        # 2 of 4: CRM). Not reported: assumed on the net debt, never read as "no debt to service"
+        # 2 of 4: CRM). Not reported: assumed on net debt (including for loss-makers, so indebted cash burners
+        # get rated D instead of bypassing --excl-bad), never read as "no debt to service"
         interest = _quarters(inc, *INTEREST).abs()
         both = op_income.index.intersection(interest.index[interest > 0])
         if len(both) >= 2:
             basis, yearly_interest = 'reported', _yearly(interest[both])
             coverage = float(op_income[both].sum() / interest[both].sum())
-        elif op_income.sum() <= 0:
-            return None  # losses and no reported interest: nothing to rate
         elif (total_debt or 0) > (cash or 0):
             basis, yearly_interest = 'estimated', (total_debt - (cash or 0)) * _ASSUMED_RATE
             coverage = _yearly(op_income) / yearly_interest
+        elif op_income.sum() <= 0:
+            return None  # losses with no net debt and no reported interest: nothing to rate (not AAA)
         else:
             basis, yearly_interest, coverage = 'none', None, 999.0  # no debt, or cash to pay it off = AAA
 
         # Secondary metrics
         net_debt_ebitda = None
-        if total_debt is not None and cash is not None and ebitda and ebitda > 0:
-            net_debt_ebitda = (total_debt - cash) / ebitda
+        if total_debt is not None and cash is not None and ebitda is not None:
+            net_debt = total_debt - cash
+            if ebitda > 0:
+                net_debt_ebitda = net_debt / ebitda
+            elif net_debt > 0:  # positive net debt with zero/negative EBITDA costs two notches (not 0)
+                net_debt_ebitda = float('inf')
 
         cash_debt_ratio = None
         if cash is not None and total_debt and total_debt > 0:
@@ -167,7 +203,7 @@ def grade_ticker(ticker_obj):
             'interest': basis,
             'metrics': [
                 ('IntCov', coverage if reported else None),
-                ('ND/EBITDA', net_debt_ebitda),
+                ('ND/EBITDA', net_debt_ebitda if net_debt_ebitda != float('inf') else None),
                 ('Cash/Debt', cash_debt_ratio),
                 ('Svc/FCF%', debt_fcf_pct if reported and debt_fcf_pct != float('inf') else None),
             ]

@@ -199,7 +199,12 @@ class TestBalanceSheetGrader(unittest.TestCase):
         for debt in (None, 50.0):        # no debt, or less than the cash
             none = self._grade(debt=debt)
             self.assertEqual((none['rating'], none['interest']), ('AAA', 'none'))
-        self.assertIsNone(self._grade(op=(-10,) * 4, debt=4100.0))   # losses and no interest figure: not rated
+        # Indebted loss-maker with no reported interest gets rated distressed (never bypasses --excl-bad)
+        distressed = self._grade(op=(-10,) * 4, debt=4100.0, fcf=(-10,) * 4)
+        self.assertEqual((distressed['rating'], distressed['interest']), ('D', 'estimated'))
+        # Debt-free / net-cash loss-maker with no reported interest stays unrated (not AAA)
+        self.assertIsNone(self._grade(op=(-10,) * 4, debt=50.0))
+        self.assertIsNone(self._grade(op=(-10,) * 4, debt=None))
 
     def test_credit_matches_quarters_and_reads_the_new_ebitda_row(self):
         nan = float('nan')
@@ -215,6 +220,105 @@ class TestBalanceSheetGrader(unittest.TestCase):
         good, burning = (self._grade(interest=(30,) * 4, debt=1100.0, fcf=(f,) * 4) for f in (80, -80))
         self.assertLess(rank[burning['rating']], rank[good['rating']])
         self.assertIsNone(dict(burning['metrics'])['Svc/FCF%'])
+        zero = self._grade(interest=(30,) * 4, debt=1100.0, fcf=(0,) * 4)
+        self.assertEqual(zero['rating'], burning['rating'])
+        self.assertIsNone(dict(zero['metrics'])['Svc/FCF%'])
+
+    def test_credit_stub_column_and_column_order_keep_all_four_quarters(self):
+        """A just-reported stub NaN column on inc/bs/cf must not drop the 4th quarter (or break seasonality),
+        and ascending/unsorted columns must produce the exact same rating and metrics."""
+        from engine.balance_sheet_grader import grade_ticker
+        nan = float('nan')
+        qs = pd.to_datetime(['2026-12-31', '2026-09-30', '2026-06-30', '2026-03-31', '2025-12-31'])
+        inc = pd.DataFrame({
+            'Operating Income': [nan, 100, 100, 100, 400],
+            'Interest Expense': [nan, 25, 25, 25, 25],
+            'Normalized EBITDA': [nan, 120, 120, 120, 420],
+        }, index=qs, dtype=float).T
+        bs = pd.DataFrame({
+            'Total Assets': [nan, 5000, 5000, 5000, 5000],
+            'Total Debt': [nan, 2000, 2000, 2000, 2000],
+            'Cash And Cash Equivalents': [nan, 200, 200, 200, 200],
+        }, index=qs, dtype=float).T
+        cf = pd.DataFrame({'Free Cash Flow': [nan, 50, 50, 50, 350]}, index=qs, dtype=float).T
+        clean = grade_ticker(MagicMock(quarterly_income_stmt=inc.iloc[:, 1:], quarterly_balance_sheet=bs.iloc[:, 1:],
+                                       quarterly_cashflow=cf.iloc[:, 1:], cashflow=pd.DataFrame()))
+        stubbed = grade_ticker(MagicMock(quarterly_income_stmt=inc, quarterly_balance_sheet=bs,
+                                         quarterly_cashflow=cf, cashflow=pd.DataFrame()))
+        reversed_cols = grade_ticker(MagicMock(quarterly_income_stmt=inc.iloc[:, ::-1],
+                                               quarterly_balance_sheet=bs.iloc[:, ::-1],
+                                               quarterly_cashflow=cf.iloc[:, ::-1], cashflow=pd.DataFrame()))
+        self.assertEqual(stubbed, clean)
+        self.assertEqual(reversed_cols, clean)
+        m = dict(stubbed['metrics'])
+        self.assertAlmostEqual(m['IntCov'], 7.0)
+        self.assertAlmostEqual(m['ND/EBITDA'], 1800 / 780)
+        self.assertAlmostEqual(m['Svc/FCF%'], 20.0)
+
+    def test_credit_uses_ocf_capex_sec_fcf_and_coalesces_partial_aliases(self):
+        """Missing 'Free Cash Flow' falls back to OCF + CapEx / SEC FCF, and partial old EBITDA/Interest rows
+        coalesce with their fallback names instead of shadowing newer quarters."""
+        from engine.balance_sheet_grader import grade_ticker
+        nan = float('nan')
+        inc = pd.DataFrame({
+            'Operating Income': [100, 100, 100, 100],
+            'Interest Expense': [nan, nan, 25, 25],
+            'Interest Expense Non Operating': [25, 25, 25, 25],
+            'EBITDA': [nan, nan, 125, 125],
+            'Normalized EBITDA': [125, 125, 125, 125],
+        }, index=self._Q, dtype=float).T
+        bs = pd.DataFrame({
+            'Total Assets': [5000] * 4, 'Total Debt': [1100] * 4, 'Cash And Cash Equivalents': [100] * 4,
+        }, index=self._Q, dtype=float).T
+        # OCF + CapEx without a 'Free Cash Flow' row
+        cf = pd.DataFrame({
+            'Operating Cash Flow': [150] * 4, 'Capital Expenditure': [-50] * 4,
+        }, index=self._Q, dtype=float).T
+        g = grade_ticker(MagicMock(quarterly_income_stmt=inc, quarterly_balance_sheet=bs,
+                                   quarterly_cashflow=cf, cashflow=pd.DataFrame()))
+        m = dict(g['metrics'])
+        self.assertAlmostEqual(m['IntCov'], 4.0)
+        self.assertAlmostEqual(m['ND/EBITDA'], 2.0)
+        self.assertAlmostEqual(m['Svc/FCF%'], 25.0)
+        # Missing middle Yahoo quarter (AMZN-like): SEC trailing FCF steps in
+        cf_gap = pd.DataFrame({'Free Cash Flow': [-35, nan, -18, 15]}, index=self._Q, dtype=float).T
+        t = MagicMock(quarterly_income_stmt=inc, quarterly_balance_sheet=bs,
+                      quarterly_cashflow=cf_gap, cashflow=pd.DataFrame())
+        t._lynch_sec_gaap = {
+            'NetCashProvidedByUsedInOperatingActivities': {'units': {'USD': [
+                {'start': '2025-10-01', 'end': '2026-09-30', 'val': 150.0, 'filed': '2026-10-30', 'form': '10-Q'}]}},
+            'PaymentsToAcquirePropertyPlantAndEquipment': {'units': {'USD': [
+                {'start': '2025-10-01', 'end': '2026-09-30', 'val': 200.0, 'filed': '2026-10-30', 'form': '10-Q'}]}},
+        }
+        g_sec = grade_ticker(t)
+        self.assertIsNone(dict(g_sec['metrics'])['Svc/FCF%'])  # negative SEC FCF (-50) penalized, hidden
+        from engine.balance_sheet_grader import _SCORE_TO_RATING
+        rank = {r: n for n, r in _SCORE_TO_RATING.items()}
+        self.assertLess(rank[g_sec['rating']], rank[g['rating']])
+
+    def test_credit_negative_ebitda_with_net_debt_costs_two_notches(self):
+        from engine.balance_sheet_grader import _SCORE_TO_RATING, grade_ticker
+        rank = {r: n for n, r in _SCORE_TO_RATING.items()}
+        inc_pos = pd.DataFrame({'Operating Income': [100] * 4, 'Interest Expense': [25] * 4,
+                                'Normalized EBITDA': [125] * 4}, index=self._Q, dtype=float).T
+        inc_neg = pd.DataFrame({'Operating Income': [100] * 4, 'Interest Expense': [25] * 4,
+                                'Normalized EBITDA': [-50] * 4}, index=self._Q, dtype=float).T
+        bs = pd.DataFrame({'Total Assets': [5000] * 4, 'Total Debt': [1100] * 4,
+                           'Cash And Cash Equivalents': [100] * 4}, index=self._Q, dtype=float).T
+        cf = pd.DataFrame({'Free Cash Flow': [80] * 4}, index=self._Q, dtype=float).T
+        pos = grade_ticker(MagicMock(quarterly_income_stmt=inc_pos, quarterly_balance_sheet=bs,
+                                     quarterly_cashflow=cf, cashflow=pd.DataFrame()))
+        neg = grade_ticker(MagicMock(quarterly_income_stmt=inc_neg, quarterly_balance_sheet=bs,
+                                     quarterly_cashflow=cf, cashflow=pd.DataFrame()))
+        self.assertEqual(rank[neg['rating']], rank[pos['rating']] - 2)
+        self.assertIsNone(dict(neg['metrics'])['ND/EBITDA'])  # inf never exposed in metrics
+        # Net-cash with negative EBITDA gets no EBITDA bonus and no penalty
+        bs_cash = pd.DataFrame({'Total Assets': [5000] * 4, 'Total Debt': [100] * 4,
+                                'Cash And Cash Equivalents': [500] * 4}, index=self._Q, dtype=float).T
+        neg_cash = grade_ticker(MagicMock(quarterly_income_stmt=inc_neg, quarterly_balance_sheet=bs_cash,
+                                          quarterly_cashflow=cf, cashflow=pd.DataFrame()))
+        self.assertIsNone(dict(neg_cash['metrics'])['ND/EBITDA'])
+        self.assertGreater(rank[neg_cash['rating']], rank[neg['rating']])
 
 
 # ─── engine/ai_research.py ───
@@ -2596,6 +2700,31 @@ class TestTechnicalTiming(unittest.TestCase):
         self.assertIsNone(backtest_edge('TEST', 'QQQ'))
         mock_bt.side_effect = Exception("Network error")
         self.assertIsNone(backtest_edge('TEST', 'QQQ'))
+
+    def test_backtest_scans_see_only_their_own_past(self):
+        """backtest() works its trailing series out once: each day must score as if the history ended that day."""
+        from experimental.back_test import _bars_by_day, _run_single_scan, _scan_series
+        rng = np.random.default_rng(7)
+
+        def history(n, start):
+            close = start * np.exp(np.cumsum(rng.normal(0, 0.02, n)))
+            return pd.DataFrame({'Open': close, 'High': close * 1.01, 'Low': close * 0.99, 'Close': close,
+                                 'Volume': rng.integers(1e5, 1e6, n)},
+                                index=pd.date_range(end='2026-12-18', periods=n, freq='B'))
+        stock, index = history(260, 100.0), history(260, 400.0)
+        index = index.drop(index.index[[30, 120, 200]])      # days only the stock has
+        stock.iloc[[90, 210], stock.columns.get_loc('Close')] = np.nan
+        times = [d + pd.Timedelta(minutes=570 + 5 * k) for d in stock.index[-20:] for k in range(12)]
+        bars = history(len(times), 100.0).set_index(pd.DatetimeIndex(times))
+        series, days = _scan_series(stock, index), _bars_by_day(bars)
+        self.assertEqual((len(days), len(days[stock.index[-1].date()])), (20, 12))
+        biases = set()
+        for i in range(60, len(stock)):
+            once = _run_single_scan(stock, index, i, day_bars=days, series=series)
+            past = _run_single_scan(stock.iloc[:i + 1], index[index.index <= stock.index[i]], i, day_bars=days)
+            self.assertEqual(repr(once), repr(past))
+            biases.add(once['bias'])
+        self.assertGreater(len(biases), 1)
 
 
 class TestSimulator(unittest.TestCase):
