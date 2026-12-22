@@ -41,7 +41,7 @@ python main.py --src database/smh.txt --top 8 --excl-bad --post --post_threads -
 | Flag | Description |
 |---|---|
 | `--src` | Path to ticker file (default: `database/mag7.txt`) |
-| `--top N` | Limit output to top N stocks by PEG deviation; runs full deep analysis (FMP, grades, technicals, edge) |
+| `--top N` | Limit output to top N stocks by PEG deviation (when the scan's index ETF closed 10%+ below its high: half by PEG deviation, half by drop from the all-time high); runs full deep analysis (FMP, grades, technicals, edge) |
 | `--excl-bad` | Exclude risk-flagged (`*`) tickers, income grade < B, and credit rating < BBB |
 | `--portfolio FILE` | Analyze every holding in `FILE` (`TICKER, SHARES` per line) and roll up weighted metrics (incompatible with `--top`, `--excl-bad`, `--weekly`) |
 | `--research` | Generate AI narratives per ticker |

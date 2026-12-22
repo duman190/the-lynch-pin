@@ -1397,6 +1397,212 @@ class TestSinceLastTime(unittest.TestCase):
             self.assertEqual(m._since_lines(picks, {}), {})      # never costs the thread
 
 
+class TestDropFromHigh(unittest.TestCase):
+    """The drop from the all-time high in the main posts and the first chart."""
+
+    ROWS = [{'Ticker': t, 'PEG': 0.91, 'Dev_SD': -2.31, 'Base': '36.6%'}
+            for t in ('INTU', 'MCHP*', 'NVDA', 'GOOGL', 'WDAY', 'ALNY', 'ROST', 'ORLY')]
+
+    @staticmethod
+    def _prices(**closes):
+        """What yf.download(group_by="ticker") returns: each symbol's highs are its closes + 10."""
+        days = pd.date_range('2026-01-01', periods=3)
+        return pd.concat({s: pd.DataFrame({'High': [c + 10 for c in v], 'Close': v}, index=days, dtype=float)
+                          for s, v in closes.items()}, axis=1)
+
+    @patch('engine.price_high.yf.download')
+    def test_drops_from_high(self, download):
+        from engine.price_high import drops_from_high
+        download.return_value = self._prices(INTU=[90, 40, 60], QQQ=[90, 80, 75])
+        drops = drops_from_high(['INTU', 'QQQ', 'INTU'], {'INTU': 50.0})
+        self.assertAlmostEqual(drops['INTU'], -50)   # at the scan's own price
+        self.assertAlmostEqual(drops['QQQ'], -25)    # at the last close
+        self.assertEqual(download.call_count, 1)
+        self.assertEqual(download.call_args.args[0], ['INTU', 'QQQ'])
+        self.assertFalse(download.call_args.kwargs['auto_adjust'])  # a chart's high, dividends not added back
+        self.assertEqual(drops_from_high(['INTU'], {'INTU': 120.0}), {'INTU': 0.0})  # a new high today
+
+    @patch('engine.price_high.yf.download')
+    def test_missing_symbols_get_a_second_try_and_never_raise(self, download):
+        from engine.price_high import drops_from_high
+        nan = float('nan')
+        download.side_effect = [self._prices(INTU=[90, 40, 50], NVDA=[nan] * 3), self._prices(NVDA=[90, 80, 80])]
+        drops = drops_from_high(['INTU', 'NVDA'])
+        self.assertEqual({s: round(d) for s, d in drops.items()}, {'INTU': -50, 'NVDA': -20})
+        self.assertEqual(download.call_args.args[0], ['NVDA'])
+        download.side_effect = RuntimeError("offline")
+        with patch('builtins.print'):
+            self.assertEqual(drops_from_high(['INTU']), {})
+
+    def test_x_line(self):
+        import main as m
+        self.assertEqual(m._pick_line(0, self.ROWS[0], -66.02), "1️⃣ INTU: PEG 0.9 (-2.3SD, -66% from ATH)| 🎯ROI:36.6%\n")
+        self.assertEqual(m._pick_line(1, self.ROWS[1], -0.3), "2️⃣ MCHP: PEG 0.9 (-2.3SD, at ATH)| 🎯ROI:36.6%\n")
+        self.assertEqual(m._pick_line(10, self.ROWS[0]), "11. INTU: PEG 0.9 (-2.3SD)| 🎯ROI:36.6%\n")
+
+    def test_threads_main_keeps_every_pick(self):
+        import main as m
+        df = pd.DataFrame(self.ROWS)
+        drops = {r['Ticker'].strip('*'): -66.02 for r in self.ROWS if r['Ticker'] != 'ORLY'}
+        title = "🚨 MARKET CLOSE: QQQ LynchPin Detector\n\n"
+        text = m._threads_main(title, "Cheap.", df, drops)
+        self.assertTrue(text.startswith(title + "🤖: Cheap.\n\nTop 8 GARP deals: PEG | from ATH | 🎯ROI\n\n"
+                                                "1️⃣ INTU: 0.9 | -66% | 🎯36.6%\n2️⃣ MCHP: 0.9 | -66% | 🎯36.6%\n"))
+        self.assertTrue(text.endswith("8️⃣ ORLY: 0.9 | n/a | 🎯36.6%"))
+        for length in range(0, 700, 7):  # whatever the AI writes, only its own line gives way
+            words = ("deep value " * 70)[:length].strip()
+            text = m._threads_main(title, words, df, drops)
+            self.assertLessEqual(len(text), m.THREADS_MAX)
+            self.assertEqual(text.count("🎯36.6%"), 8)
+            self.assertEqual("…" in text, f"🤖: {words}\n" not in text and bool(words))
+        text = m._threads_main("x" * 230, "deep value " * 20, df, drops)  # no room left for a useful line
+        self.assertNotIn("🤖", text)
+        self.assertEqual(text.count("🎯36.6%"), 8)
+        text = m._threads_main(title, "", df, {})  # no highs at all: no empty column
+        self.assertIn("Top 8 GARP deals: PEG | 🎯ROI\n\n1️⃣ INTU: 0.9 | 🎯36.6%\n", text)
+        self.assertNotIn("🤖", text)
+
+    def test_chart_draws_both_bars_and_badges(self):
+        import tempfile
+        import matplotlib.pyplot as plt
+        from graphics.visualizer import LynchPinVisualizer
+        viz = LynchPinVisualizer(output_dir=tempfile.mkdtemp())
+        rows = pd.DataFrame([dict(self.ROWS[0]), dict(self.ROWS[1], Base='-4.0%', Dev_SD=0.42), dict(self.ROWS[2])])
+
+        def draw(drops):
+            with patch.object(viz, '_get_benchmark_data', return_value=("S&P 500 (5.0Y)", 12.2)), \
+                    patch.object(plt, 'close'):
+                self.assertGreater(os.path.getsize(viz.plot_comparative_benchmark(rows, "spy", drops)), 10_000)
+            fig = plt.gcf()
+            texts = [t.get_text() for t in fig.axes[0].texts + fig.texts]
+            bars = [(round(b.get_y()), round(b.get_height())) for b in fig.axes[0].patches]
+            plt.close(fig)
+            return texts, bars
+
+        texts, bars = draw({'SPY': -6.4, 'INTU': -66.02, 'MCHP': -39.0})  # NVDA: no high known
+        for t in ('12.2%', '-6%', '36.6%', '-66%', '-4.0%', '-39%', 'PEG 0.91', '-2.3 SD', '+0.4 SD',
+                  'PROJECTED 5Y ROI vs DROP FROM ALL-TIME HIGH'):
+            self.assertIn(t, texts)
+        self.assertEqual(texts.count('-2.3 SD'), 1)
+        self.assertEqual(bars, [(0, 12), (-6, 6), (0, 37), (-66, 66), (-39, 39), (0, 37)])  # MCHP: no ROI bar below 0
+        texts, bars = draw({})  # Yahoo sent no highs: the ROI bars alone, under the old title
+        self.assertIn('5Y INDEX RETURN vs PROJECTED 5Y BASE CASE ROI', texts)
+        self.assertEqual(bars, [(0, 12), (0, 37), (0, 37)])
+
+
+class TestSellOffRanking(unittest.TestCase):
+    """The scan's index 10%+ below its high: picks are ranked half by PEG deviation, half by drop from the high."""
+
+    DF = pd.DataFrame({'Ticker': ['XEL', 'INTU', 'ADBE*', 'NVDA', 'COST'], 'Dev_SD': [-2.2, -2.3, -1.8, -2.0, 1.0],
+                       'PEG': 1.0, 'Base': '20.0%'})
+    DROPS = {'XEL': -4.0, 'INTU': -64.0, 'ADBE': -70.0, 'NVDA': -38.0, 'COST': -15.0}
+
+    def _order(self, drops, df=None):
+        import main as m
+        return list(m._rank_picks(self.DF if df is None else df, drops)['Ticker'])
+
+    def test_ranks(self):
+        self.assertEqual(self._order({}), ['INTU', 'XEL', 'NVDA', 'ADBE*', 'COST'])           # deviation alone
+        # ranks (deviation, drop): INTU 1+2, ADBE 4+1, NVDA 3+3, XEL 2+5, COST 5+4
+        self.assertEqual(self._order(self.DROPS), ['INTU', 'ADBE*', 'NVDA', 'XEL', 'COST'])
+        self.assertEqual(self._order(dict(self.DROPS, ADBE=-99.9)), self._order(self.DROPS))  # ranks, not sizes
+        import main as m
+        self.assertEqual(list(m._rank_picks(self.DF, self.DROPS).columns), list(self.DF.columns))
+        some = {k: v for k, v in self.DROPS.items() if k != 'INTU'}                           # INTU: 1/5 and a half
+        self.assertEqual(self._order(some)[:2], ['INTU', 'ADBE*'])
+
+    def _sell_off(self, index, drops):
+        import main as m
+        with patch.object(m, 'index_drop', return_value=index) as i, patch('builtins.print') as p, \
+                patch.object(m, 'drops_from_high', return_value=drops) as d:
+            out = m._sell_off_drops(self.DF, 'QQQ', {'INTU': 1.0})
+        i.assert_called_once_with('QQQ')
+        return out, d, " ".join(str(c.args[0]) for c in p.call_args_list)
+
+    def test_switch(self):
+        for index in (-6.1, -9.99, 0.0, None):  # None: Yahoo did not answer
+            out, d, _ = self._sell_off(index, self.DROPS)
+            self.assertEqual(out, (None, {}))
+            d.assert_not_called()
+        for index in (-10.0, -19.0):
+            drops = dict(self.DROPS, QQQ=index - 0.4)  # from the intraday high, as in the chart
+            out, d, log = self._sell_off(index, drops)
+            self.assertEqual(out, (index - 0.4, drops))
+            self.assertEqual(d.call_args.args[0], ['XEL', 'INTU', 'ADBE', 'NVDA', 'COST', 'QQQ'])
+            self.assertIn("a sell-off", log)
+        self.assertEqual(self._sell_off(-12.0, self.DROPS)[0], (-12.0, self.DROPS))  # no high for the index itself
+        out, _, log = self._sell_off(-19.0, {'XEL': -4.0, 'INTU': -64.0, 'ADBE': -70.0, 'QQQ': -19.4})
+        self.assertEqual(out, (None, {}))
+        self.assertIn("only 3 of 5", log)
+
+    def test_each_scan_uses_its_own_index(self):
+        import argparse
+        import main as m
+        for src, weekly, idx in (("database/nasdaq_100.txt", False, "QQQ"), ("database/smh.txt", False, "SMH"),
+                                 ("database/igv.txt", False, "IGV"), ("database/schd.txt", False, "SCHD"),
+                                 ("database/mag7.txt", False, "MAGS"), ("database/fintwit_100.txt", True, "SPY")):
+            self.assertEqual(m._resolve_idx_name(argparse.Namespace(src=src, weekly=weekly, portfolio=None)), idx)
+
+    @patch('engine.price_high.yf.download')
+    def test_index_drop_uses_closes(self, download):
+        from engine.price_high import index_drop
+        days = pd.date_range('2026-01-01', periods=3)
+        frame = pd.DataFrame({('High', 'SMH'): [500.0, 90, 90], ('Close', 'SMH'): [100.0, 80, 88]}, index=days)
+        download.return_value = frame
+        self.assertAlmostEqual(index_drop('SMH'), -12)
+        self.assertEqual(download.call_args.args[0], "SMH")
+        download.side_effect = [RuntimeError("busy"), frame]
+        with patch('builtins.print'):
+            self.assertAlmostEqual(index_drop('SMH'), -12)
+            download.side_effect = RuntimeError("offline")
+            self.assertIsNone(index_drop('SMH'))
+
+    def _scan(self, index):
+        """A dry run over five stocks; returns the X main post, the Threads main post and the chart's drops."""
+        import sys, tempfile
+        import main as m
+        src = os.path.join(tempfile.mkdtemp(), "nasdaq_100.txt")
+        with open(src, "w") as f:
+            f.write("\n".join(self.DROPS))
+        rows = {t.strip('*'): dict(TestMainRefusesPartialScans.ROW, Ticker=t.strip('*'), Dev_SD=d)
+                for t, d in zip(self.DF['Ticker'], self.DF['Dev_SD'])}
+
+        class FakeEngine:
+            def __init__(self, sym):
+                self.sym, self.info, self.ticker = sym, {"currentPrice": 10.0}, MagicMock()
+
+            def get_ticker_stats(self, enrich=False):
+                return dict(rows[self.sym])
+
+        with patch.object(sys, 'argv', ['main.py', '--src', src, '--post', '--post_threads', '--dry-run']), \
+                patch.object(m, 'LynchPinEngine', FakeEngine), patch.object(m, 'index_drop', return_value=index), \
+                patch.object(m, 'drops_from_high', side_effect=lambda s, p=None: {
+                    k: dict(self.DROPS, QQQ=-12.0)[k] for k in s}), \
+                patch.object(m, 'LynchPinVisualizer') as viz, patch.object(m, 'LynchPinResearcher') as r, \
+                patch.object(m, 'XPublisher') as x, patch.object(m, 'ThreadsPublisher') as t, patch('builtins.print'):
+            r.return_value.get_batch_narrative.return_value = "SENTIMENT: calm"
+            self.assertEqual(m.main(), 0)
+        return (x.preview.call_args.args[0], t.preview.call_args.args[0],
+                viz.return_value.plot_comparative_benchmark.call_args.args[2])
+
+    def test_posts_say_when_it_is_on(self):
+        import re
+
+        def order(text):
+            return re.findall(r"(?:XEL|INTU|ADBE|NVDA|COST)(?=:)", text)
+        x, threads, drops = self._scan(-12.4)
+        self.assertIn("📉 Sell-off mode: QQQ is 12% below its high", x)
+        self.assertIn("📉 QQQ is 12% below its high: ranked half by PEG SD, half by drop\n\nTop 5", threads)
+        self.assertEqual(order(x), ['INTU', 'ADBE', 'NVDA', 'XEL', 'COST'])
+        self.assertEqual(order(threads), order(x))
+        self.assertEqual(drops, dict(self.DROPS, QQQ=-12.0))
+        x, threads, drops = self._scan(-6.1)
+        self.assertNotIn("📉", x + threads)
+        self.assertEqual(order(x), ['INTU', 'XEL', 'NVDA', 'ADBE', 'COST'])
+        self.assertEqual(order(threads), order(x))
+        self.assertEqual(drops, dict(self.DROPS, QQQ=-12.0))
+
+
 class TestMainRefusesPartialScans(unittest.TestCase):
     """A scan Yahoo throttled is not posted (exit 2), unless --force-post; --dry-run never posts."""
 
@@ -1425,6 +1631,8 @@ class TestMainRefusesPartialScans(unittest.TestCase):
         x = MagicMock()
         with patch.object(sys, 'argv', ['main.py', '--src', src] + argv), \
                 patch.object(m, 'LynchPinEngine', FakeEngine), \
+                patch.object(m, 'drops_from_high', return_value={}), \
+                patch.object(m, 'index_drop', return_value=-6.1), \
                 patch.object(m, 'XPublisher', x), patch.object(m, 'ThreadsPublisher'), \
                 patch.object(m, 'LynchPinResearcher') as r, \
                 patch.object(sh, 'BACKOFFS', ()), patch('builtins.print') as p:

@@ -3,7 +3,8 @@ import numpy as np
 import scipy.stats as stats
 import os
 import yfinance as yf
-from matplotlib.patches import FancyBboxPatch
+from matplotlib.patches import FancyBboxPatch, Patch
+from matplotlib.patheffects import withStroke
 from matplotlib.transforms import Bbox, IdentityTransform
 
 # The per-ticker chart's stat boxes (ui/native/src/layout.rs draws them the same): padding around the text and
@@ -146,114 +147,92 @@ class LynchPinVisualizer:
             except Exception: continue
         return "S&P 500", 10
 
-    def plot_comparative_benchmark(self, df, source_name):
-        """High-pop bar chart with corrected top-heavy glowing highlights."""
-        plt.figure(figsize=(12, 7))
+    def plot_comparative_benchmark(self, df, source_name, drops=None):
+        """The scan's first chart: each pick's projected 5Y ROI going up, next to the index's own 5Y return, and
+        how far it is below its all-time high going down (``drops``, {symbol: %}, price_high.drops_from_high; a
+        symbol without one gets no lower bar). The badges carry the PEG, and its distance from its own mean."""
+        drops = drops or {}
         index_label, index_return = self._get_benchmark_data(source_name)
+        index_sym = next((sym for sym, lbl in BENCHMARKS.values() if index_label.startswith(lbl)), None)
 
-        labels, returns, pegs = [index_label], [index_return], [None]
+        # label (the index's years on a second line), ROI, drop, badges
+        bars = [('\n('.join(index_label.rsplit(' (', 1)), index_return, drops.get(index_sym), None, None)]
         for _, row in df.iterrows():
-            labels.append(row['Ticker'].replace('*', ''))
-            returns.append(float(row['Base'].replace('%', '')))
-            pegs.append(row['PEG'])
+            sym = row['Ticker'].replace('*', '')
+            bars.append((sym, float(row['Base'].replace('%', '')), drops.get(sym),
+                         f"PEG {row['PEG']:.2f}", f"{row['Dev_SD']:+.1f} SD"))
+        has_drops = any(drop is not None for _, _, drop, _, _ in bars)
 
-        x_pos = np.arange(len(labels))
-        sky_blue = '#5D9CEC'
-        pure_white = '#FFFFFF'
-        
-        from matplotlib.patches import FancyBboxPatch
+        sky_blue, orange, grey, red = '#5D9CEC', '#D97B29', '#444444', '#FF4B2B'
+        white, background = '#FFFFFF', '#121212'
+        fig, ax = plt.subplots(figsize=(12, 7.6))
+        ax.set_facecolor(background)
 
-        # 1. BARS WITH ROUNDED EDGES AND GLOW
-        ax = plt.gca()
-        bar_width = 0.8
-        # Rounded "cylinder" top: 0.5 data units deep, as wide as the bar. The corner radius is at most
-        # half the box in each direction (a wider one overlaps the two corner curves into a flat tick on
-        # top, a taller one turns a thin box inside out), the depth comes from the mutation aspect
-        cap_r = bar_width / 2
-        cap_aspect = 0.5 / cap_r
+        top = max(max(roi for _, roi, _, _, _ in bars), index_return, 1.0)
+        low = min([drop for _, _, drop, _, _ in bars if drop is not None] + [0.0])
+        span = (top - low) * 1.17          # the y axis, with room for the numbers above and below the bars
+        label_gap, badge_height = span * 0.013, span * 0.06
+        bar_width, corner = 0.72, 0.12
+        aspect = span / 9                  # makes the corners round: y runs over far more units than x
 
-        def rounded(x, y, w, h, **kw):
-            r = max(0.0, min(cap_r, h / (2 * cap_aspect)))
-            return FancyBboxPatch((x, y), w, h, boxstyle=f'round,pad=0,rounding_size={r}',
-                                  mutation_aspect=cap_aspect, **kw)
+        def draw_bar(x, value, color, badge):
+            """A rounded bar from 0 to ``value`` with its number at the end and the badge inside, or past the
+            number when the bar is too short to hold it."""
+            up = color != orange
+            height = max(value, 0) if up else -value  # a negative ROI is only its number: down is the drop
+            if height > span * 0.002:
+                ax.add_patch(FancyBboxPatch(
+                    (x - bar_width / 2, min(0, value)), bar_width, height, mutation_aspect=aspect,
+                    boxstyle=f'round,pad=0,rounding_size={min(corner, height / (2.1 * aspect))}',
+                    facecolor=color, edgecolor=white, linewidth=2, alpha=0.93, zorder=2))
+            sign = 1 if up else -1
+            end = max(value, 0) if up else value
+            ax.text(x, end + sign * label_gap, f'{value:.1f}%' if up else f'{round(value)}%', ha='center',
+                    va='bottom' if up else 'top', color=white, fontweight='black', fontsize=14.5, zorder=6,
+                    path_effects=[withStroke(linewidth=5, foreground=background)])  # the index line stays off it
+            if badge:
+                inside = abs(end) > badge_height * 1.3
+                ax.text(x, end * 0.45 if inside else end + sign * (span * 0.05 + badge_height * 0.6), badge,
+                        ha='center', va='center', color=white, fontsize=9.5, fontweight='black', zorder=10,
+                        bbox=dict(facecolor=background, edgecolor=white, boxstyle='round,pad=0.38', linewidth=1.6))
 
-        for i, val in enumerate(returns):
-            is_index = (i == 0)
-            base_color = '#444444' if is_index else sky_blue
+        for x, (_, roi, drop, peg, dev) in enumerate(bars):
+            draw_bar(x, roi, sky_blue if x else grey, peg)
+            if drop is not None:
+                draw_bar(x, drop, orange, dev)
 
-            # Glow layer (behind)
-            glow = rounded(x_pos[i] - bar_width/2 - 0.02, -0.5, bar_width + 0.04, val + 0.5,
-                           facecolor='none', edgecolor=sky_blue,
-                           linewidth=5, alpha=0.15, zorder=1)
-            ax.add_patch(glow)
+        right = len(bars) - 0.5
+        ax.axhline(0, color=white, lw=2.2, zorder=4)
+        ax.plot([-0.5, right], [index_return] * 2, color=red, linestyle='--', lw=2.5, zorder=5)
+        ax.text(right + 0.05, index_return, 'INDEX\nFLOOR', color=red, fontweight='black', fontsize=11,
+                ha='left', va='center', zorder=6)
 
-            # Main bar with white border
-            bar = rounded(x_pos[i] - bar_width/2, 0, bar_width, val,
-                          facecolor=base_color, edgecolor=pure_white,
-                          linewidth=2.5, alpha=0.9, zorder=2)
-            ax.add_patch(bar)
+        ax.set_xlim(-0.5, right + 0.069 * len(bars))
+        ax.set_ylim(low - span * 0.075 if has_drops else 0, top + span * 0.075)
+        ax.set_xticks(range(len(bars)))
+        ax.set_xticklabels([b[0] for b in bars], fontweight='bold', color='#E0E0E0', fontsize=13)
+        ax.tick_params(axis='x', length=0, pad=8)
+        ax.set_yticks([])
+        for spine in ax.spines.values():
+            spine.set_visible(False)
 
-            # Top-Down Airy Glow clipped to rounded bar shape (unclipped, the thin top layers spilled a
-            # grey band above the bar that curved against its top)
-            glow_start = val * 0.7
-            for level in np.linspace(glow_start, val, 20):
-                intensity = ((level - glow_start) / (val - glow_start)) ** 2.0
-                glow_bar = rounded(x_pos[i] - bar_width/2, level, bar_width, val - level,
-                                   facecolor=pure_white, edgecolor='none',
-                                   alpha=intensity * 0.15, zorder=3)
-                ax.add_patch(glow_bar)
-                glow_bar.set_clip_path(bar)
+        fig.text(0.03, 0.945, 'PROJECTED 5Y ROI vs DROP FROM ALL-TIME HIGH' if has_drops
+                 else '5Y INDEX RETURN vs PROJECTED 5Y BASE CASE ROI',
+                 fontsize=20, fontweight='bold', color=sky_blue)
+        # ROI is a yearly rate, the drop a total: the legend says which is which
+        legend = [(sky_blue, 'Projected ROI, % per year (base case)'), (grey, 'Index return, % per year')]
+        if has_drops:
+            legend.append((orange, 'Below all-time high, % today'))
+            fig.text(0.98, 0.014, "SD: how far today's PEG is from the stock's own 5Y mean", fontsize=10.5,
+                     color='#9A9A9A', ha='right')
+        fig.legend(handles=[Patch(facecolor=c, edgecolor=white, label=text) for c, text in legend],
+                   loc='upper left', bbox_to_anchor=(0.022, 0.935), ncol=3, frameon=False, fontsize=12,
+                   labelcolor='#E0E0E0', handlelength=1.4, columnspacing=1.6)
+        fig.subplots_adjust(left=0.03, right=0.98, top=0.87, bottom=0.1)
 
-        # 2. RED INDEX FLOOR LINE
-        plt.axhline(index_return, color='#FF4B2B', linestyle='--', lw=3, alpha=1.0, zorder=5)
-        plt.text(len(labels) - 0.5, index_return + 1.2, 'INDEX FLOOR', color='#FF4B2B',
-                 fontweight='black', fontsize=12, ha='right', zorder=6)
-
-        # 3. STYLING THE AXIS
-        ax = plt.gca()
-        ax.set_facecolor('#121212')
-        plt.title('5Y INDEX RETURN vs PROJECTED 5Y BASE CASE ROI',
-                  loc='left', fontsize=20, fontweight='bold', pad=15, color=sky_blue)
-        
-        for spine in ['top', 'right']: ax.spines[spine].set_visible(False)
-        ax.spines['bottom'].set_color('#444444')
-        ax.spines['left'].set_color('#444444')
-
-        # 4. ANNOTATIONS: BOLD PERCENTAGES & GLOWING BADGES
-        for i, val in enumerate(returns):
-            # Top Percentage
-            plt.text(i, val + 1.8, f'{val:.1f}%', ha='center', va='bottom', 
-                     color=pure_white, fontweight='black', fontsize=15)
-
-            # PEG Badges: Bold White borders with high contrast
-            if pegs[i] is not None:
-                # Main Badge Body
-                plt.text(i, val * 0.35, f'PEG {pegs[i]:.2f}',
-                         ha='center', va='center', color=pure_white, 
-                         fontsize=12, fontweight='black',
-                         bbox=dict(facecolor='#121212', 
-                                   edgecolor=pure_white, 
-                                   boxstyle='round,pad=0.6', 
-                                   linewidth=2.5), zorder=10)
-                
-                # Subtle Cyan Glow behind the badge to make it "pop"
-                plt.text(i, val * 0.35, f'PEG {pegs[i]:.2f}',
-                         ha='center', va='center', color='none',
-                         bbox=dict(facecolor='none', 
-                                   edgecolor=sky_blue, 
-                                   boxstyle='round,pad=0.8', 
-                                   linewidth=5, 
-                                   alpha=0.2), zorder=9)
-
-        plt.xticks(x_pos, labels, fontweight='bold', color='#E0E0E0', fontsize=12)
-        ax.set_xlim(-0.6, len(labels) - 0.4)
-        ax.set_ylim(0, max(returns) * 1.25)
-        plt.ylabel('% ANNUALIZED RETURN', fontweight='bold', alpha=0.9, color='#B0B0B0', labelpad=15)
-        
-        plt.tight_layout()
         path = os.path.join(self.output_dir, "benchmark_comparison.png")
-        plt.savefig(path, dpi=300, facecolor='#121212')
-        plt.close()
+        fig.savefig(path, dpi=300, facecolor=background)
+        plt.close(fig)
         return path
 
     def plot_ticker_distribution(self, row, grade_result=None, bs_result=None, tech_result=None, edge_result=None):

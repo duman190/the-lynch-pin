@@ -13,12 +13,13 @@ from engine.lynch_pin_core import LynchPinEngine, MODEL_VERSION
 from engine.income_statement_grader import print_grader_table, grade_ticker
 from engine.balance_sheet_grader import print_grader_table as print_bs_table, grade_ticker as grade_bs_ticker
 from engine.ai_research import LynchPinResearcher
+from engine.price_high import SELL_OFF, drops_from_high, index_drop
 from engine.technical_timing import analyze as analyze_technicals, backtest_edge
 from engine.statements import trailing_fcf
 from engine.portfolio import parse_portfolio_file, compute_weights, weighted_metrics, format_weighted_summary
 from graphics.visualizer import LynchPinVisualizer
 from social.x_publisher import XPublisher, strip_cashtags
-from social.threads_publisher import ThreadsPublisher
+from social.threads_publisher import MAX_CHARS as THREADS_MAX, ThreadsPublisher
 from social.scan_archive import (SCAN_DIR, add_since_line, ai_ticker_narrative, last_picks, save_scan, scan_kind,
                                  since_line, split_ai_overviews)
 
@@ -88,6 +89,74 @@ def _since_lines(picks, engines, root=SCAN_DIR):
     except Exception as e:  # a nicety: never lose the thread over it
         print(f"  ⚠️ No 'since last time' lines ({type(e).__name__}: {e})")
     return {s: line for s, line in lines.items() if line}
+
+
+NUM_EMOJIS = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"]
+
+
+def _pick_emoji(i):
+    return NUM_EMOJIS[i] if i < len(NUM_EMOJIS) else f"{i + 1}."
+
+
+def _pick_line(i, row, drop=None):
+    """A pick's line in the main X post; ``drop`` is its % below the all-time high (None: not known)."""
+    high = "" if drop is None else ", at ATH" if round(drop) == 0 else f", {round(drop)}% from ATH"
+    return (f"{_pick_emoji(i)} {row['Ticker'].replace('*', '')}: PEG {row['PEG']:.1f} ({row['Dev_SD']:.1f}SD{high})"
+            f"| 🎯ROI:{row['Base']}\n")
+
+
+def _bare(df):
+    """The frame's tickers without the risk flag."""
+    return df['Ticker'].str.replace('*', '', regex=False)
+
+
+def _rank_picks(df, drops):
+    """The scan's order, best first: the lowest PEG deviation. When the scan's index is in a sell-off ``drops``
+    ({ticker: % below its all-time high}) is given, and the score is half the rank by deviation, half the rank by
+    drop. From 2013 to 2025 that did as well as deviation alone or better, on average, in the months an index was
+    10%+ below its high (few separate sell-offs). Ranks, not the values, so one extreme drop cannot carry a
+    stock; a stock without a drop counts as average."""
+    if not drops:
+        return df.sort_values(by='Dev_SD', ascending=True)
+    score = 0.5 * df['Dev_SD'].rank(pct=True) + 0.5 * _bare(df).map(drops).rank(pct=True).fillna(0.5)
+    return df.assign(_score=score).sort_values(by=['_score', 'Dev_SD']).drop(columns='_score')
+
+
+def _sell_off_drops(df, idx_name, prices):
+    """``(the index's drop, {symbol: drop})`` when the scan's own index is in a sell-off; ``(None, {})`` when it is
+    not, or when Yahoo does not have the highs of nearly all the stocks."""
+    drop = index_drop(idx_name)
+    if drop is None:
+        return None, {}
+    where = f"{idx_name} closed {abs(drop):.1f}% below its high"
+    if drop > SELL_OFF:
+        print(f"\n📈 {where}, no sell-off: ranking by PEG deviation")
+        return None, {}
+    drops = drops_from_high([*_bare(df), idx_name], prices)
+    known = sum(s in drops for s in _bare(df))
+    if known < 0.8 * len(df):
+        print(f"\n⚠️ {where}, but only {known} of {len(df)} all-time highs: ranking by PEG deviation")
+        return None, {}
+    print(f"\n📉 {where}, a sell-off: ranking half by PEG deviation, half by drop from the all-time high")
+    return drops.get(idx_name, drop), drops  # the number in the first chart
+
+
+def _threads_main(title, sentiment, df, drops, sell_off=None, idx_name="SPY"):
+    """The main Threads post: one short row per pick. Threads cuts a post at THREADS_MAX characters, which used
+    to cost the last picks, so the 🤖 line is shortened instead (or left out when little of it would stay)."""
+    picks = "" if sell_off is None else (f"📉 {idx_name} is {abs(sell_off):.0f}% below its high: "
+                                         "ranked half by PEG SD, half by drop\n\n")
+    picks += f"Top {len(df)} GARP deals: PEG | {'from ATH | ' if drops else ''}🎯ROI\n\n"
+    for i, r in enumerate(df.to_dict('records')):
+        drop = drops.get(r['Ticker'].replace('*', ''))
+        high = "" if not drops else "n/a | " if drop is None else f"{round(drop)}% | "
+        picks += f"{_pick_emoji(i)} {r['Ticker'].replace('*', '')}: {r['PEG']:.1f} | {high}🎯{r['Base']}\n"
+    picks = picks.rstrip()
+    frame = f"{title}🤖: \n\n{picks}"
+    room = THREADS_MAX - len(frame)
+    if len(sentiment) > room:
+        sentiment = sentiment[:room - 1].rsplit(' ', 1)[0].rstrip(' ,;:.') + "…" if room >= 40 else ""
+    return f"{title}🤖: {sentiment}\n\n{picks}" if sentiment else title + picks
 
 
 def _sort_positions(df, weights):
@@ -275,10 +344,12 @@ def main():
         if exclude:
             df = df[~df['Ticker'].isin(exclude)]
 
+    sell_off, drops = None, {}  # the index's drop in a sell-off; each symbol's % below its all-time high
     if args.portfolio:
         df = _sort_positions(df, weights)
     else:
-        df = df.sort_values(by='Dev_SD', ascending=True)
+        sell_off, drops = _sell_off_drops(df, _resolve_idx_name(args), prices)
+        df = _rank_picks(df, drops)
     if args.top:
         df = df.head(args.top)
     if args.excl_bad:
@@ -325,7 +396,7 @@ def main():
         if args.portfolio:
             df = _sort_positions(df, weights)
         else:
-            df = df.sort_values(by='Dev_SD', ascending=True)
+            df = _rank_picks(df, drops)
 
         # Reprint with enriched data
         _print_table(df)
@@ -461,11 +532,14 @@ def main():
     if args.plot or args.post or args.post_threads:
         print(f"\n📊 GENERATING DARK-MODE VISUALS IN tmp/...")
         viz = LynchPinVisualizer(output_dir="tmp")
+        if not args.portfolio:
+            drops = {**drops, **drops_from_high([s for s in (*_bare(df), _resolve_idx_name(args))
+                                                 if s not in drops], prices)}
         if args.portfolio:
             # Weight donut + weighted stats replaces the index benchmark bar chart
             comparison_img = viz.plot_portfolio(weights, portfolio_metrics)
         else:
-            comparison_img = viz.plot_comparative_benchmark(df, "spy" if args.weekly else args.src)
+            comparison_img = viz.plot_comparative_benchmark(df, "spy" if args.weekly else args.src, drops)
 
         for _, row in df.iterrows():
             sym = row['Ticker'].replace('*', '')
@@ -495,18 +569,19 @@ def main():
             main_tweet += (portfolio_narrative or "Portfolio bull/bear thesis unavailable.") + \
                           f"\n\n👇 {len(weights)} positions, largest first{excluded_note}:"
         else:
+            if sell_off is not None:
+                main_tweet += (f"📉 Sell-off mode: {idx_name} is {abs(sell_off):.0f}% below its high, so these are "
+                               "ranked half by PEG deviation, half by drop from ATH.\n\n")
             main_tweet += f"Top {len(df)} GARP deals + ROI Projections:\n\n"
 
-        num_emojis = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"]
         ticker_sub_tweets = []
         picks = _pick_numbers(df, prices)
         since = {} if args.portfolio else _since_lines(picks, engines)  # read before this scan is archived
 
         for i, (_, r) in enumerate(df.iterrows()):
             clean_t = r['Ticker'].replace('*', '')
-            emoji = num_emojis[i] if i < 10 else f"{i+1}."
             if not args.portfolio:
-                main_tweet += f"{emoji} {clean_t}: PEG {r['PEG']:.1f} ({r['Dev_SD']:.1f}SD)| 🎯ROI:{r['Base']}\n"
+                main_tweet += _pick_line(i, r, drops.get(clean_t))
 
             # Extract full AI narrative for this ticker. X rejects a post with more than one
             # cashtag (403, even the same one twice), so the narrative's own cashtags are
@@ -630,24 +705,19 @@ def main():
             threads_main = f"🔥 WEEKLY SPECIAL: Top deals among 💯 most discussed stocks on FinTwit this week..👀\n\nLynchPin Detector\n\n"
         else:
             threads_main = f"🚨 MARKET CLOSE: {idx_name} LynchPin Detector\n\n"
-        if sentiment_text:
-            sent_clean = sentiment_text.replace(f'${idx_name}', idx_display).replace('$', '')
-            threads_main += f"🤖: {sent_clean}\n\n"
+        sent_clean = sentiment_text.replace(f'${idx_name}', idx_display).replace('$', '')
         if args.portfolio:
+            if sent_clean:
+                threads_main += f"🤖: {sent_clean}\n\n"
             threads_main += (portfolio_narrative or "Portfolio bull/bear thesis unavailable.") + \
                             f"\n\n👇 {len(weights)} positions, largest first{excluded_note}:"
         else:
-            threads_main += f"Top {len(df)} GARP deals + ROI Projections:\n\n"
+            threads_main = _threads_main(threads_main, sent_clean, df, drops, sell_off, idx_name)
 
-        num_emojis = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"]
         threads_sub = []
 
-        for i, (_, r) in enumerate(df.iterrows()):
+        for _, r in df.iterrows():
             clean_t = r['Ticker'].replace('*', '')
-            emoji = num_emojis[i] if i < 10 else f"{i+1}."
-            if not args.portfolio:
-                threads_main += f"{emoji} {clean_t}: PEG {r['PEG']:.1f} ({r['Dev_SD']:.1f}SD)| 🎯ROI:{r['Base']}\n"
-
             raw_narrative = (ai_ticker_narrative(bulk_ai_text, clean_t)
                              or "Valuation disconnect detected via quantitative analysis.")
             raw_narrative = raw_narrative.replace('📊 Reverse DCF:', '\n📊:')

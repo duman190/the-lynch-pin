@@ -3,6 +3,8 @@ import os
 import time
 import random
 
+MAX_CHARS = 499  # Threads refuses a post of more than 500 characters
+
 
 class ThreadsPublisher:
     def __init__(self):
@@ -12,10 +14,10 @@ class ThreadsPublisher:
 
     @staticmethod
     def _truncate(text):
-        """Truncate to 499 chars max, replacing last 3 with ... if over."""
-        if len(text) <= 499:
+        """Truncate to MAX_CHARS, replacing the last 3 with ... if over."""
+        if len(text) <= MAX_CHARS:
             return text
-        return text[:496] + "..."
+        return text[:MAX_CHARS - 3] + "..."
 
     def _create_container(self, text, topic_tag=None, image_url=None, reply_to=None):
         """Creates a media container and returns its ID."""
