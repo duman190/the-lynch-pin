@@ -653,7 +653,7 @@ def portal_data(d):
     if _num(p.get("profit_margin")) is not None:
         money.append(f"net {p['profit_margin'] * 100:.0f}%")
     if _num(p.get("free_cashflow")) is not None:
-        money.append(f"FCF {_money(p['free_cashflow'], cur)}")
+        money.append(f"FCF {_money(p['free_cashflow'], p.get('fcf_currency') or cur)}")
     if _num(p.get("dividend_yield")):
         money.append(f"dividend {p['dividend_yield']:.1f}%")
     if money:
@@ -736,9 +736,10 @@ def portal_data(d):
     return "\n".join(out)
 
 
-def scan_brief(row, info, grade=None, credit=None, technicals=None, edge=None):
+def scan_brief(row, info, grade=None, credit=None, technicals=None, edge=None, fcf=None):
     """The daily scan's ticker as the same data block the portal's AI overview reads (main.py passes it
-    to the scan's thread prompt): the engine row, the Yahoo quote the engine already holds, the grades."""
+    to the scan's thread prompt): the engine row, the Yahoo quote the engine already holds, the grades,
+    the free cash flow from the statements."""
     from ui.formats import _extract_price, _num, format_credit, format_income, format_stats, format_technicals
     from ui.quick import profile_from_info
     info = info or {}
@@ -747,7 +748,7 @@ def scan_brief(row, info, grade=None, credit=None, technicals=None, edge=None):
         "ticker": sym, "status": "done", "name": info.get("longName") or info.get("shortName") or sym,
         "sector": info.get("sector"), "industry": info.get("industry"), "currency": info.get("currency") or "USD",
         "market_cap": _num(info.get("marketCap")), "price": _extract_price(info),
-        "profile": profile_from_info(info), "stats": format_stats(row), "flagged": str(row.get("Ticker", "")).endswith("*"),
+        "profile": profile_from_info(info, fcf), "stats": format_stats(row), "flagged": str(row.get("Ticker", "")).endswith("*"),
         "income": format_income(grade), "credit": format_credit(credit),
         "technicals": format_technicals(technicals), "edge": dict(edge) if edge else None,
     })

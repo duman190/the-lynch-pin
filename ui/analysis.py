@@ -18,6 +18,7 @@ import traceback
 import matplotlib
 
 from engine.growth_estimator import is_stand_in
+from engine.statements import trailing_fcf
 from ui import fastchart, yahoo
 from ui.formats import _extract_price, _num, format_credit, format_income, format_stats, format_technicals
 from ui.quick import profile_from_info, quick_overview
@@ -225,6 +226,7 @@ class TickerAnalyzer:
             ctx["g"] = b["grade_income"](ticker_obj)
             ctx["b"] = b["grade_bs"](ticker_obj)
             data["income"], data["credit"] = format_income(ctx["g"]), format_credit(ctx["b"])
+            data["profile"] = profile_from_info(ctx["engine"].info or {}, trailing_fcf(ticker_obj))
             dcf_fn = b.get("dcf")
             if dcf_fn is not None and "row" in ctx:
                 try:  # the DCF model (ui/dcf.py) is a bonus: never fail the grades over it

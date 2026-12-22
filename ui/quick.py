@@ -330,7 +330,8 @@ def _flags(d):
     if metrics.get("ND/EBITDA") is not None and metrics["ND/EBITDA"] > r["nd_ebitda"]:
         add("watch", f"Net debt {metrics['ND/EBITDA']:.1f}x EBITDA (above {r['nd_ebitda']:.0f}x).")
     if _num(p.get("free_cashflow")) is not None and p["free_cashflow"] < 0:
-        add("high", f"Negative free cash flow ({_money(p['free_cashflow'], d.get('currency'))}): growth is funded, "
+        cur = p.get("fcf_currency") or d.get("currency")
+        add("high", f"Negative free cash flow ({_money(p['free_cashflow'], cur)}): growth is funded, "
                     f"not earned.")
     if _num(p.get("payout_ratio")) and p["payout_ratio"] > r["payout"]:
         add("watch", f"Dividend payout {p['payout_ratio'] * 100:.0f}% of earnings: the dividend is not covered.")
@@ -367,12 +368,13 @@ def quick_overview(d):
             "stomach_test": _flags(d), "rules": dict(RULES)}
 
 
-def profile_from_info(info):
-    """The company facts the Quick Overview uses, from the quote Yahoo already returned (no extra call)."""
+def profile_from_info(info, fcf=None):
+    """The company facts the Quick Overview uses, from the quote Yahoo already returned (no extra call).
+    ``fcf``: free cash flow from the statements (engine.statements.trailing_fcf). The quote's own is not used."""
     keys = {"summary": "longBusinessSummary", "employees": "fullTimeEmployees", "city": "city", "state": "state",
             "country": "country", "website": "website", "beta": "beta",
             "dividend_yield": "dividendYield",  # already in percent (2.46 = 2.46%); the margins are fractions
-            "payout_ratio": "payoutRatio", "short_float": "shortPercentOfFloat", "free_cashflow": "freeCashflow",
+            "payout_ratio": "payoutRatio", "short_float": "shortPercentOfFloat",
             "operating_margin": "operatingMargins", "profit_margin": "profitMargins",
             "recommendation": "recommendationKey", "target_mean": "targetMeanPrice",
             "analysts": "numberOfAnalystOpinions"}
@@ -385,6 +387,10 @@ def profile_from_info(info):
             v = None
         if v is not None:
             out[k] = v
+    if _num(fcf) is not None:
+        out["free_cashflow"] = _num(fcf)
+        if info.get("financialCurrency"):  # not always the share price's: an ADR reports at home
+            out["fcf_currency"] = info["financialCurrency"]
     return out
 
 

@@ -322,3 +322,32 @@ def test_portfolio_overview_reads_the_weighted_metrics():
 
     few = portfolio_overview({"PEG": None, "Coverage": 1.0}, {"MSFT": 0.25, "AAPL": 0.25, "KO": 0.25, "V": 0.25})
     assert few["verdict"] == "Not enough valuation data to price this portfolio." and "Only 4 positions" in few["bear"]
+
+
+def test_free_cash_flow_comes_from_the_statements_in_their_currency(msft):
+    """Yahoo's own quote figure said MSFT made $3.0B and GOOGL -$1.2B (Dec 2026): 60.0B and 19.7B in the statements."""
+    from ui.llm import portal_data
+    assert "free_cashflow" not in quick.profile_from_info(KO_INFO)  # KO_INFO has the quote's figure
+    assert "free_cashflow" not in quick.profile_from_info(KO_INFO, float("nan"))
+    d = copy.deepcopy(msft)
+    d.pop("quick", None)
+    d["profile"] = quick.profile_from_info(dict(KO_INFO, financialCurrency="KRW"), -2.5e12)
+    assert "FCF -2.5T KRW" in portal_data(d)  # an ADR: priced in dollars, reports in won
+    assert any("Negative free cash flow (-2.5T KRW)" in f["text"] for f in quick.quick_overview(d)["stomach_test"])
+    d["profile"] = quick.profile_from_info(dict(KO_INFO, financialCurrency="USD"), 60e9)
+    assert "FCF $60.0B" in portal_data(d)
+
+
+def test_analysis_reads_free_cash_flow_off_the_statements(settings):
+    import pandas as pd
+    from ui.tests import fakes
+
+    class Engine(fakes.FakeEngine):
+        def __init__(self, sym):
+            super().__init__(sym)
+            self.info = dict(fakes.MSFT_INFO, freeCashflow=3.0e9, financialCurrency="USD")
+            q = pd.to_datetime(["2026-09-30", "2026-06-30", "2026-03-31", "2025-12-31"])
+            self.ticker = type("T", (), {"quarterly_cashflow": pd.DataFrame({"Free Cash Flow": [15e9] * 4}, index=q).T})()
+
+    d = TickerAnalyzer(settings, backends=fakes.backends(engine=Engine)).run("MSFT")
+    assert d["profile"]["free_cashflow"] == 60e9

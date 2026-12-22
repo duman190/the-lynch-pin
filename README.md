@@ -154,7 +154,7 @@ When `w_cyc > 0`, Bear / Base / Bull scenarios smoothly blend `(1 − w_cyc) × 
 |---|---|
 | **1. Revenue reversion** | Bear reverts toward the 10Y secular trendline; Base holds an intermediate path; Bull holds peak demand (capped so extreme peaks don't compound boom revenue another +10%/yr). |
 | **2. Margin normalization** | Net margin reverts partway (Base) or mostly (Bear) toward the 10Y median, with FCF margin anchored to historical FCF/NI conversion. |
-| **3. Endogenous buybacks** | 5Y cumulative free cash flow minus dividends funds share repurchases (55% FCF allocation, capped at `−10%/yr`), lifting EPS even when top-line revenue normalizes. |
+| **3. Endogenous buybacks** | 5Y cumulative free cash flow (starting from the last four quarters' cash flow statements) minus dividends funds share repurchases (55% FCF allocation, capped at `−10%/yr`), lifting EPS even when top-line revenue normalizes. |
 | **4. Inverse-margin exit P/E** | Applies cyclical P/E inversion: peak-margin Bull cases receive a **lower** exit P/E than normalized Base cases, while trough-margin earnings re-rate higher. |
 
 - **Regime labels:** Valuation charts and portal cards show the detected regime directly in the header — e.g. `MSFT VALUATION (COMPOUNDER)`, `MU VALUATION (CYCLICAL)`, `NVDA VALUATION (INFLECTION)`, `CAT VALUATION (SEMI-CYCLICAL)`, `JPM VALUATION (FINANCIAL)` — and cyclical/inflection tickers with `w_cyc ≥ 0.25` get a phase badge (`Cyclical · Peak` / `Trough`) and cycle-aware Reverse DCF explanations in both `main.py` daily reviews and the portal.

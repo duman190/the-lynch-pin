@@ -14,6 +14,7 @@ from engine.income_statement_grader import print_grader_table, grade_ticker
 from engine.balance_sheet_grader import print_grader_table as print_bs_table, grade_ticker as grade_bs_ticker
 from engine.ai_research import LynchPinResearcher
 from engine.technical_timing import analyze as analyze_technicals, backtest_edge
+from engine.statements import trailing_fcf
 from engine.portfolio import parse_portfolio_file, compute_weights, weighted_metrics, format_weighted_summary
 from graphics.visualizer import LynchPinVisualizer
 from social.x_publisher import XPublisher, strip_cashtags
@@ -120,8 +121,10 @@ def _ticker_briefs(df, engines, grader_data, bs_data, tech_data, edge_data):
     for row in df.to_dict('records'):
         sym = row['Ticker'].replace('*', '')
         try:
-            briefs[sym] = scan_brief(row, getattr(engines.get(sym), 'info', None), grader_data.get(sym),
-                                     bs_data.get(sym), tech_data.get(sym), edge_data.get(sym))
+            eng = engines.get(sym)
+            briefs[sym] = scan_brief(row, getattr(eng, 'info', None), grader_data.get(sym), bs_data.get(sym),
+                                     tech_data.get(sym), edge_data.get(sym),
+                                     fcf=trailing_fcf(getattr(eng, 'ticker', None)))
         except Exception as e:  # never lose the thread over the richer prompt
             print(f"  ⚠️ {sym}: no AI brief ({type(e).__name__}: {e}); using the raw metrics")
     return briefs

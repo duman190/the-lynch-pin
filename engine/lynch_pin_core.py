@@ -104,7 +104,7 @@ def _is_real_yf_ticker(ticker):
 # Raise it with any change that moves PEG, deviation, growth or ROI for the same market data: scans keep it with
 # their picks, and numbers from two versions are never compared (social.scan_archive.since_line). 2 = Dec 2026:
 # fiscal Q4s in the SEC sums, short-term growth held, scenarios that never rise with the price
-MODEL_VERSION = 2
+MODEL_VERSION = 3
 
 # XBRL tags/units for quarterly series extraction (in priority order)
 _SEC_EPS_TAGS = ['EarningsPerShareDiluted']

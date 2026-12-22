@@ -27,7 +27,7 @@ import time
 import numpy as np
 import pandas as pd
 
-from engine.statements import REVENUE, row
+from engine.statements import CAPEX_TAGS, OCF_TAGS, REVENUE, row, trailing_fcf
 
 YEARS = 5
 SCENARIOS = ("bear", "base", "bull")
@@ -50,15 +50,6 @@ _OI_TAGS = (
     "IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest",
 )
 _NI_TAGS = ("NetIncomeLoss", "ProfitLoss")
-_OCF_TAGS = (
-    "NetCashProvidedByUsedInOperatingActivities",
-    "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations",
-)
-_CAPEX_TAGS = (
-    "PaymentsToAcquirePropertyPlantAndEquipment",
-    "PaymentsToAcquireProductiveAssets",
-    "PaymentsToAcquirePropertyPlantAndEquipmentAndIntangibleAssets",
-)
 
 
 def _clamp(x, lo, hi):
@@ -135,7 +126,7 @@ def _ntm_revenue(ticker, info, fin_currency, now=None):
 
 
 def _estimate_anchors(engine, peg_proj):
-    """Estimate (ntm_rev, ntm_margin, shares_hist_pct, fcfm0) using only already-fetched quote/statements/SEC."""
+    """Estimate {rev, m (NTM), shares_hist (%/yr), ttm_rev} using only already-fetched quote/statements/SEC."""
     info = getattr(engine, "info", None) or {}
     ticker = getattr(engine, "ticker", None)
     currency = info.get("currency") or "USD"
@@ -207,9 +198,19 @@ def _estimate_anchors(engine, peg_proj):
     if m1 is None:
         return None
 
-    fcf_info = _fin(info.get("freeCashflow"))
-    fcfm0 = (fcf_info / ttm_rev) if (fcf_info is not None and ttm_rev and ttm_rev > 0) else None
-    return {"rev": float(ntm_rev), "m": float(m1), "shares_hist": float(shares_hist), "fcfm0": fcfm0}
+    return {"rev": float(ntm_rev), "m": float(m1), "shares_hist": float(shares_hist), "ttm_rev": ttm_rev}
+
+
+def _fcf_margin_now(engine, ttm_rev):
+    """Trailing free cash flow / revenue from the company's statements, None without them (the 10Y median then
+    stands in). May read one more statement from Yahoo, so it is only asked for cyclicals."""
+    if not ttm_rev or ttm_rev <= 0:
+        return None
+    await_prefetch = getattr(engine, "_await_prefetch", None)
+    if callable(await_prefetch):  # the portal is already fetching it: don't ask twice
+        await_prefetch(("quarterly_cashflow",))
+    fcf = trailing_fcf(getattr(engine, "ticker", None), newest=False)  # the same quarters as the revenue
+    return fcf / ttm_rev if fcf is not None else None
 
 
 def compute_cycle_profile(facts_gaap, info, ntm_rev, ntm_margin, ticker=None):
@@ -223,8 +224,8 @@ def compute_cycle_profile(facts_gaap, info, ntm_rev, ntm_margin, ticker=None):
     revs = sec_annual_series(facts_gaap, _REV_TAGS, 10)
     nis = sec_annual_series(facts_gaap, _NI_TAGS, 10)
     ois = sec_annual_series(facts_gaap, _OI_TAGS, 10)
-    ocfs = sec_annual_series(facts_gaap, _OCF_TAGS, 10)
-    capexs = sec_annual_series(facts_gaap, _CAPEX_TAGS, 10)
+    ocfs = sec_annual_series(facts_gaap, OCF_TAGS, 10)
+    capexs = sec_annual_series(facts_gaap, CAPEX_TAGS, 10)
 
     # Supplement missing years from already-fetched Yahoo annual income_stmt (never triggers new HTTP if cached)
     if ticker is not None:
@@ -537,7 +538,7 @@ def apply_cyclical_adjustment(engine, peg_proj):
         market_cap = sh * peg_proj["price"] if sh and sh > 0 else None
 
     peg_sc = _peg_scenarios(peg_proj, anchors["m"], anchors["shares_hist"], conv)
-    mid_sc = _midcycle_scenarios(cycle, anchors["rev"], anchors["m"], anchors["fcfm0"], conv,
+    mid_sc = _midcycle_scenarios(cycle, anchors["rev"], anchors["m"], _fcf_margin_now(engine, anchors["ttm_rev"]), conv,
                                  hist_pe, market_cap, peg_proj["div_yield"], anchors["shares_hist"])
 
     blended = {}

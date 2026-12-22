@@ -2775,6 +2775,102 @@ class TestMainPortfolioHelpers(unittest.TestCase):
 
 # ─── engine/cyclical_roi.py ───
 
+class TestTrailingFreeCashFlow(unittest.TestCase):
+    """The figure the AI text, the red flags and the cyclical model use: the statements', never the quote's."""
+
+    from types import SimpleNamespace
+    Q = pd.to_datetime(['2026-09-30', '2026-06-30', '2026-03-31', '2025-12-31', '2025-09-30'])
+
+    def _ticker(self, quarterly=None, annual=None, cols=None):
+        q = pd.DataFrame(quarterly, index=cols if cols is not None else self.Q).T if quarterly else pd.DataFrame()
+        a = pd.DataFrame(annual, index=pd.to_datetime(['2025-12-31', '2024-12-31'])).T if annual else pd.DataFrame()
+        return self.SimpleNamespace(quarterly_cashflow=q, cashflow=a)
+
+    def test_sums_the_four_newest_quarters(self):
+        from engine.statements import trailing_fcf
+        googl = {'Free Cash Flow': [-9.1, -5.9, 10.1, 24.6, 24.5]}
+        self.assertAlmostEqual(trailing_fcf(self._ticker(googl)), 19.7)
+        shuffled = self._ticker(googl)
+        shuffled.quarterly_cashflow = shuffled.quarterly_cashflow.iloc[:, [3, 0, 4, 2, 1]]
+        self.assertAlmostEqual(trailing_fcf(shuffled), 19.7)
+
+    def test_a_missing_value_comes_from_operating_cash_flow_less_capex(self):
+        from engine.statements import trailing_fcf
+        nan = float('nan')
+        parts = {'Operating Cash Flow': [40, 40, 40, 40, 40], 'Capital Expenditure': [-10, -10, -10, -10, -10]}
+        self.assertEqual(trailing_fcf(self._ticker(parts)), 120)
+        self.assertEqual(trailing_fcf(self._ticker(dict(parts, **{'Free Cash Flow': [25, nan, 25, 25, 25]}))), 105)
+
+    @staticmethod
+    def _sec(flows):
+        """{tag: [(start, end, val)]} as companyfacts lists them."""
+        return {tag: {"units": {"USD": [{"start": s, "end": e, "val": v, "filed": e, "form": "10-Q"} for s, e, v in r]}}
+                for tag, r in flows.items()}
+
+    def test_a_missing_quarter_is_read_from_the_sec_filings(self):
+        from engine.statements import trailing_fcf
+        amzn = [-34.8, float('nan'), -18.2, 14.9, 0.4]  # Yahoo has no June quarter
+        ytd = lambda now, year, before: [("2026-01-01", "2026-09-30", now), ("2026-07-01", "2026-09-30", 1),
+                                         ("2025-01-01", "2025-12-31", year), ("2025-01-01", "2025-09-30", before)]
+        t = self._ticker({'Free Cash Flow': amzn}, {'Free Cash Flow': [7.7, 32.9]})
+        self.assertIsNone(trailing_fcf(t))   # last year's +7.7 would hide this year's burn
+        t._lynch_sec_gaap = self._sec({
+            "NetCashProvidedByUsedInOperatingActivities": ytd(113.8, 139.5, 85.1),
+            "PaymentsToAcquirePropertyPlantAndEquipment": [("2016-01-01", "2016-12-31", 6.7)],  # a tag no longer filed
+            "PaymentsToAcquireProductiveAssets": ytd(175.7, 131.8, 92.3)})
+        self.assertAlmostEqual(trailing_fcf(t), 168.2 - 215.2)
+        # a company that files the 12 months themselves
+        year = lambda v: [("2025-10-01", "2026-09-30", v), ("2026-01-01", "2026-09-30", 1)]
+        t._lynch_sec_gaap = self._sec({"NetCashProvidedByUsedInOperatingActivities": year(168.3),
+                                       "PaymentsToAcquireProductiveAssets": year(215.2)})
+        self.assertAlmostEqual(trailing_fcf(t), 168.3 - 215.2)
+        # filings that end before Yahoo's newest quarter, or a year that cannot be put together: no figure
+        old = [("2025-01-01", "2025-12-31", 10)]
+        for flows in (old, [("2026-01-01", "2026-09-30", 5)]):
+            t._lynch_sec_gaap = self._sec({"NetCashProvidedByUsedInOperatingActivities": flows,
+                                           "PaymentsToAcquireProductiveAssets": flows})
+            self.assertIsNone(trailing_fcf(t))
+
+    def test_the_filings_win_only_while_yahoo_is_a_quarter_behind(self):
+        from engine.cyclical_roi import _fcf_margin_now
+        from engine.statements import trailing_fcf
+        for end, want in (("2026-12-27", 150.0), ("2026-09-27", 80.0)):
+            t = self._ticker({'Free Cash Flow': [20.0] * 5})
+            t._lynch_sec_gaap = self._sec({"NetCashProvidedByUsedInOperatingActivities": [("2025-12-29", end, 170.0)],
+                                           "PaymentsToAcquireProductiveAssets": [("2025-12-29", end, 20.0)]})
+            self.assertEqual(trailing_fcf(t), want)
+            # the cyclical model divides by Yahoo's revenue, so it keeps Yahoo's quarters
+            self.assertAlmostEqual(_fcf_margin_now(self.SimpleNamespace(ticker=t), 400.0), 0.2)
+
+    def test_the_fiscal_year_only_when_nothing_newer_is_reported(self):
+        from engine.statements import trailing_fcf
+        year = {'Free Cash Flow': [73.3, 72.8]}
+        self.assertEqual(trailing_fcf(self._ticker(None, year)), 73.3)
+        self.assertEqual(trailing_fcf(self._ticker({'Free Cash Flow': [1, 1]}, year, cols=self.Q[3:])), 73.3)
+        self.assertIsNone(trailing_fcf(self._ticker({'Free Cash Flow': [1, 1]}, year, cols=self.Q[:2])))
+        # a just-reported quarter with no cash flow yet: the 4 before it
+        self.assertEqual(trailing_fcf(self._ticker({'Free Cash Flow': [float('nan'), 1, 1, 1, 1]}, year)), 4)
+
+    def test_no_statements_no_figure(self):
+        from engine.statements import trailing_fcf
+
+        class Throttled:
+            @property
+            def quarterly_cashflow(self):
+                raise RuntimeError("429")
+        for t in (None, MagicMock(), Throttled(), self._ticker(), self._ticker({'Net Income': [1] * 5})):
+            self.assertIsNone(trailing_fcf(t))
+
+    def test_the_cyclical_model_ignores_the_quotes_figure(self):
+        from engine.cyclical_roi import _fcf_margin_now
+        t = self._ticker({'Free Cash Flow': [20.0] * 5})
+        eng = self.SimpleNamespace(info={"freeCashflow": -500.0}, ticker=t, _await_prefetch=MagicMock())
+        self.assertAlmostEqual(_fcf_margin_now(eng, 400.0), 0.2)
+        eng._await_prefetch.assert_called_once_with(("quarterly_cashflow",))
+        self.assertIsNone(_fcf_margin_now(eng, None))
+        self.assertIsNone(_fcf_margin_now(self.SimpleNamespace(info=eng.info, ticker=self._ticker()), 400.0))
+
+
 class TestCyclicalROI(unittest.TestCase):
 
     @staticmethod
